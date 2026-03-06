@@ -1,0 +1,310 @@
+# 7단계_기술명세서_구현_세부일정.txt
+
+---
+
+## Week 1 — Kernel Heartbeat & Runtime Core
+
+### 1-1. 메인 런타임 루프 구현 (`kernel.py`)
+
+* Boot → Recovery → Listen → Execute → Checkpoint 순환 구조 구현
+* 10ms Tick Cycle (100Hz) 고정
+* State Machine 정의:
+  `[BOOT → RECOVERY → IDLE → RESPOND → MAINT → DEGRADED → READ_ONLY → SHUTDOWN]`
+- READ_ONLY 상태는 “노드 레벨(Node-level)” 상태이다.
+- READ_ONLY 전환 시:
+1) slots.log append 및 모든 Write API는 즉시 차단된다.
+2) GoalQueue / MAINT_TASK는 중단된다.
+3) USER_QUERY Read는 허용되되, CommitIndex와 LastAppliedIndex가 일치하는 데이터에 한해 응답한다.
+4) Core B(Farmer)는 자동 Suspend 상태로 유지된다.
+
+
+
+* Event Queue 3중 구조:
+
+  * InputQueue
+  * GoalQueue
+  * MaintenanceQueue
+* Graceful Shutdown:
+
+  * StopSignal 수신
+  * Memory Checkpoint
+  * slots.log / recovery.log Flush
+  * Exit(0)
+* Panic Recovery:
+
+  * slots.log Replay
+  * recovery.log Rollback
+  * Memory 100% 복구
+
+### 1-2. Cognitive State Machine
+
+* thought.log 원자적 기록
+
+  * 현재 탐색 노드
+  * 검색어
+  * Goal_ID
+  * 남은 Loop 횟수
+* 재기동 시 마지막 인지 지점부터 재개
+* 상태 Enum:
+
+  * THINKING
+  * BAKING
+  * JUDGING
+  * IDLE_LEARNING
+
+Gate:
+
+* 크래시 후 동일 탐색 단계 재개 성공 100%
+
+---
+
+## Week 2 — Kernel Governance & Scheduling
+
+### 2-1. Resource Governance
+
+* Tick 10ms 유지
+* Heartbeat 감시
+* 3 Tick(30ms) 무응답 시 Kill + Hot Restart
+- 단, SIGUSR1로 Suspend 요청이 발행된 Core B는 0.1초 Safe-point grace를 적용하고, Safe-point 실패 시에만 Kill한다. (단, 30ms 내 Safe-point ACK 미도달 시 즉시 Kill. ACK 이후 정리/flush는 최대 0.1초 허용)
+
+### 2-2. Backpressure 정책
+
+* InputQueue 90% 초과 시 Goal Suspend
+* Queue 90% 초과 시 Priority < 5 우선 Drop, Goal Suspend
+* 동순위면 Oldest Drop. USER_QUERY는 최후 Drop
+- 단, Priority < 5 이벤트 풀이 고갈되어도 Priority ≥ 5로 Drop을 확장하지 않는다. 대신 GOAL_TASK/MAINT_TASK는 Suspend 유지 + 신규 GOAL/MAINT 이벤트 생성/큐 진입을 거부하여 Queue 점유율이 90% 이하로 회복될 때까지 유입을 차단한다. USER_QUERY는 최후 Drop 원칙을 유지한다.
+
+### 2-3. Multi-processing 실행 모델
+
+* Core A / Core B 멀티프로세스 격리
+* Shared Memory로 Reflex 공유
+* SIGUSR1 0.1초 내 Safe-point 도달
+* 실패 시 Kill + Restart
+
+### 2-4. TTL 정책
+
+* 모든 이벤트 TTL = 5초
+* 만료 시 StaleEventError Drop
+- 단, USER_QUERY가 TTL 만료로 폐기되는 경우 “조용히 Drop”하지 말고, StaleEventError를 사용자에게 명시적으로 반환한다.
+
+Gate:
+
+* Core B 0.1초 내 Suspend 100%
+* TTL 초과 이벤트 100% Drop
+
+---
+
+## Week 3 — Event Object Schema & Strict Scheduling
+
+### 3-1. Event Struct 정의
+
+```
+struct Event {
+ Type(1B),
+ ID(16B_UUID),
+ Priority(1B),
+ TTL(4B),
+ Payload_Ptr(8B),
+ Trace_ID(16B)
+}
+```
+
+### 3-2. Type Enum
+
+* 0x00 USER_QUERY
+* 0x01 GOAL_TASK
+* 0x02 MAINT_TASK
+* 0x03 RECOVERY
+* 0x04 BENCH
+
+### 3-3. Strict Scheduling
+
+* Queue 90% 도달 시 Priority < 5 Drop
+* Strict Scheduling의 Drop 규칙은 Week 2의 Backpressure 정책(2-2)에 명시된 Drop 규칙(=Priority < 5 우선 Drop, 동순위 Oldest, USER_QUERY 최후 Drop)을 그대로 따른다.
+
+Gate:
+
+* 스키마 외 이벤트 생성 0건
+
+---
+
+## Week 4 — Resilience Layer
+
+### 4-1. Disk Full 대응
+
+* 95% 도달 시 READ_ONLY 전환
+* Web Cache 강제 퇴거
+
+### 4-2. Registry 불일치 복구
+
+* slots.log 전체 Replay
+* 주소록 100% 재구축
+
+Gate:
+
+* Disk 95% 시 자동 READ_ONLY 100%
+
+---
+
+## Week 5 — Benchmark Core Spec
+
+### 5-1. SLO 정의
+
+* Reflex ≤ 10ms (p99)
+* ChainWalk ≤ 50ms (p95)
+* Boot Replay ≤ 3초
+- 기준: 1억 노드(100M nodes) 환경에서 Boot Replay ≤ 3초
+* RAM/IO 선형 확장성
+- 설정 임계치(예: 8GB RAM)까지 선형 확장 유지
+
+* (운영 강제) config.py에 목표 Latency/RAM 상한을 정의하고, 초과 시 Shard Split을 강제 실행한다.
+* Gate: 상한 초과 조건에서 Shard Split이 100% 발동하며, 회귀 테스트로 고정한다.
+
+
+### 5-2. Workload 정의
+
+* Read:
+
+  * Reflex 70%
+  * Graph 25%
+  * Chain 5%
+* Write:
+
+  * Idle 1000 ops/s
+  * Burst 시 0 감쇠
+
+### 5-3. Success Metrics
+
+* Edge Density +20%
+* E2E Latency ≤ 0.5초
+
+---
+
+## Week 6 — Intelligence QA & Stress Suite
+
+### 6-1. Hallucination Zero Test
+
+* Z-Shard 100% 일치
+* 비트 단위 대조
+
+### 6-2. Logical Completeness 검사
+
+* 끊긴 연결 0
+
+### 6-3. Contention Test
+
+* 동일 Slot_ID 100 CAS
+* p99 < 5ms
+
+### 6-4. Tail Latency
+
+- 상위 0.1% Tail Latency 상시 모니터링 (p99.9 기준)
+
+### 6-5. Memory Pressure Test
+
+* RAM 95% 도달 시 Disk Swap 성능 측정
+
+Gate:
+
+* Hallucination Rate 0%
+
+---
+
+## Week 7 — Reproducible Benchmark & Regression Gate
+
+### 7-1. 환경 고정
+
+* NVMe ≥ 2000MB/s
+* fsync=ON
+* CPU Affinity 고정
+
+### 7-2. Regression Rule
+
+* p99 Latency 15% 이상 증가 시 Fail
+* 20% 이상 악화 시 자동 빌드 차단
+* Drop Caches 후 Cold Run(첫 실행, Warm-up 없음) 기록
+* 100회 반복 후 Hot Run 기록(Cold/Hot 분리 저장)
+
+### 7-3. JSON Histogram Report
+
+* Run_ID 기록
+* Entropy_State 기록
+
+---
+
+## Week 8 — Cluster Sharding
+
+### 8-1. Strong Consistency
+
+* slots.log Leader Only Append
+* Follower Replicate-only
+* Write는 Leader로 강제 라우팅
+
+### 8-2. Raft-Lite Consensus
+
+* Quorum N/2+1
+* Ack N/2+1 Commit
+* Split-Brain Fencing
+* Joint Consensus
+* Epoch 관리
+
+- Leader 선출 완료 전까지 모든 Write는 차단한다.
+
+### 8-3. Partition Runbook
+
+* Minority → READ_ONLY
+* Majority → Leader 재선출
+* Epoch 낮은 그룹 Overwrite
+* Minority 그룹은 Stale_Data_Warning과 함께 “마지막으로 확인된 체크포인트 데이터만” 제공한다.
+
+### 8-4. Catch-up
+
+* master_registry.json Snapshot
+* slots.log Segment Replay
+
+### 8-5. Client Redirect
+
+* 301 스타일 리더 주소 반환
+
+### 8-6. LastAppliedIndex 검증
+
+* CommitIndex 일치 시만 최신 인정
+
+### 8-7. Physical Schema
+
+```
+[Term(8B)][Index(8B)][Op_Code(1B)]
+[Slot_ID(4B)][New_Head(8B)][Checksum(4B)]
+```
+
+### 8-8. Fencing Token
+
+* Epoch_ID(8B)
+* Token < Current_Epoch Reject
+
+### 8-9. Remote Shard & Cluster_Map Read Path
+
+* 로컬 미보유 요청 시 Cluster_Map 기반으로 원격 노드의 Z-bin 조회
+* LastAppliedIndex != CommitIndex 인 노드는 최신 Read 금지(기존 8-6과 연동), 필요 시 Leader/동기화된 Shard로 원격 조회/리다이렉트
+
+Gate:
+
+* Split-Brain 발생 시 이중 리더 0건
+* Epoch 낮은 쓰기 수용 0건
+
+---
+Phase 7 Spec 항목:
+
+* Kernel Loop
+* Cognitive Journal
+* Governance
+* Scheduling
+* Resilience
+* Benchmark
+* Intelligence QA
+* Regression Gate
+* Cluster
+* Consensus
+* Physical Schema
+
+

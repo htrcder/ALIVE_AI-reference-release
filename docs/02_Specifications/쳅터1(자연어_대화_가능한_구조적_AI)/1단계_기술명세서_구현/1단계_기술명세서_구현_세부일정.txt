@@ -1,0 +1,268 @@
+## 기술명세서1단계_구현_세부일정.txt
+
+### 목적
+
+* 기술명세서 1단계 기능을 **1:1로 전부 구현**하고, Gate로 증명한다.
+* 벡터/LSH/임베딩 금지.
+엔티티 중요도 계산은 stats.log 기반 IDF만 사용.
+alias는 표면형 정규화(동일개체 통합) 용도로만 사용하며,
+중요도 계산 또는 후보 선정 규칙에 관여하지 않는다.
+
+---
+
+# 0. 산출물/폴더 규칙 (고정)
+
+### 필수 파일(명세서 1단계 대응)
+
+1) 공개 API(명세서에서 지칭한 파일명 고정)
+src/agent.py (내부적으로 src/phase1/agent_impl.py 또는 src/phase1/agent.py를 import 하는 thin wrapper)
+src/router.py
+src/reasoner.py
+src/extract.py
+2) Phase1 내부 구현(세부 구현 모듈)
+src/phase1/alias.py
+src/phase1/warmup.py
+src/phase1/divergence.py
+src/phase1/pruning.py
+src/phase1/correction.py
+src/phase1/disambiguation.py
+src/phase1/circuit_breakers.py
+src/phase1/ssot_policy.md
+
+### Phase1 config 키(고정)
+- CS_MAX_X = 20.0
+- PRUNE_DENSITY_THRESHOLD = 0.15
+- DEPTH_ALPHA = 1.0  # Phase 1 고정값 (변경 금지)
+- ENTITY_TOP_K = 8
+- TARGET_CATEGORY_RULE = "router_ssot_v1"
+
+
+
+
+### 필수 테스트
+
+* `tests/phase1/test_01_dynamic_gating.py`
+* `tests/phase1/test_02_idf_and_depth.py`
+* `tests/phase1/test_03_warmup_blackhole_bake.py`
+* `tests/phase1/test_04_divergence_deepening.py`
+* `tests/phase1/test_05_contextual_pruning.py`
+* `tests/phase1/test_06_self_correction_backtracking.py`
+* `tests/phase1/test_07_semantic_disambiguation.py`
+* `tests/phase1/test_08_safety_circuit_breakers.py`
+* `tests/phase1/test_09_ssot_policy.py`
+* `tests/phase1/test_10_phase1_integration.py`
+
+---
+
+# 1. 기능 1:1 체크리스트 (이거 전부 구현해야 “1단계 완료”)
+
+(1) 인지적 동적 게이팅 (Cognitive Dynamic Gating)
+(2) 통계적 엔티티 추출 & 가변 깊이 공식 (IDF + Dynamic Depth)
+(3) 선제적 지식 평탄화 Warm-up (Black Hole + baker 1-hop)
+(4) 모순 기반 탐색 심화 (Divergence Deepening)
+(5) 가치 기반 실시간 가지치기 (Contextual Pruning)
+(SSOT) 단일 진실원천 정책(SSOT) 명문화 + 위반 감지
+(6) 자가 교정 & 물리적 회귀 (Self-Correction & Backtracking)
+(7) 의미론적 동음이의어 구분 (Semantic Disambiguation)
+(8) 탐색 루프 안전장치 (Safety Circuit Breakers)
+
+---
+
+# 2. 주차별 세부 일정 (5주)
+
+## Week 1 — (1)(2) 기반: 동적 게이팅 + IDF/Depth 공식 고정
+
+### W1-T1 입력 정규화(Canonicalize) + alias 정규화 기본
+
+* canonicalize: lower/space/punct/unicode normalize
+“alias 정규화/동치화(resolve):
+목적: ‘애플/Apple/APPLE’ 같은 표면형 통합
+금지: alias를 이용해 엔티티 중요도(Mass/IDF)나 후보 선정 규칙을 대체/보정”
+
+### W1-T2 Complexity Score Cs(0~1) 구현 (명세서 수치 고정)
+
+* Cs 구성: (IDF 합 + 문장 구조 복잡도) → 0~1 정규화
+* 구간 정책 **명세서 그대로**:
+
+  * Cs < 0.2: `max_loops=0`, `AutoGap=False` (탐색 생략)
+1) Cs < 0.2에서는 cache hit(근거 포함 AnswerRecord)일 때만 답변한다.
+2) Cs < 0.2 AND cache miss이면 즉시 UNKNOWN 반환한다.
+3) 위 경우 warm-up / build_graph / pruning / correction / disambiguation 전부 실행 금지(바로 리턴).
+  * 0.2 ≤ Cs ≤ 0.7: `max_loops=4`
+  * Cs > 0.7: `max_loops=8`, `depth += 1`
+
+- AutoGap 기본값: Cs ≥ 0.2 인 경우 True로 고정(재검색은 MaxRepairs=2 제한)
+
+
+### W1-T3 Mass(word)=ln(TotalDocs/(1+DF)) / IDF 모델 구현
+
+* DF, TotalDocs 관리
+- DF/TotalDocs SSOT는 stats.log(append-only). 재시작 시 replay로 복원.
+- DF/TotalDocs 갱신은 ‘외부 지식 입력 문서 commit(쓰기)’에서만 발생.
+- 읽기/탐색/warm-up/build_graph 중 stats 갱신 금지.
+
+warm-up 등 시스템 생성 슬롯은 stats에 기록/반영 금지.
+* 엔티티 후보 점수 산출(통계 기반)
+- entity 후보는 ENTITY_TOP_K로 고정.
+- 동점일 때 tie-break: (1) 더 긴 토큰 우선, (2) 사전식(lexicographic) 오름차순.
+- 최종 entity list는 **“점수 내림차순 + tie-break”**로 결정론 고정.
+
+### W1-T4 Dynamic Depth 공식 고정
+
+* `depth = int(log(Global_IDF) * alpha)` (alpha는 config로 고정값)
+* depth 범위 1~6으로 고정 + 테스트로 고정
+
+
+✅ Week1 Gate
+
+* `test_01_dynamic_gating.py` 통과
+* `test_02_idf_and_depth.py` 통과
+* 동일 입력 → 동일 Cs/Depth 결정(결정론)
+
+---
+
+## Week 2 — (3) Warm-up: Black Hole 탐지 + baker 1-hop 선제 베이킹
+
+### W2-T1 Black Hole 리스트 생성
+
+* 추출 엔티티를 storage/registry와 대조해서 미존재 개념 목록화
+* 결과: `unknown_entities[]`
+
+### W2-T2 Knowledge_Warmup_Loop 구현
+
+* unknown_entities 각각에 대해 1-hop 정의/속성 “선제 베이킹 요청” 생성
+* Warm-up 완료 후에만 메인 build_graph 수행
+
+### W2-T3 baker 호출 인터페이스(스텁→실체 연결)
+
+* Phase1 수준에서는:
+
+  * “정의 슬롯/속성 슬롯/출처 메타” 최소 생성
+* 실패 시: 해당 엔티티는 UNKNOWN 후보로 표시(거짓 생성 금지)
+
+✅ Week2 Gate
+
+* `test_03_warmup_blackhole_bake.py` 통과
+* “warmup이 실제로 bake 요청을 만들고, bake 결과가 storage에 들어간다”가 증명
+
+---
+
+## Week 3 — (4)(5) Divergence Deepening + Contextual Pruning
+
+### W3-T1 Divergence Score 누적 + 임계치 트리거
+
+* 긍정/부정, 원인 충돌 등 “모순 징후”를 divergence로 누적
+* 임계치 넘으면:
+
+  * `max_loops += 2`
+- MAX_LOOPS_HARD = 10 하드 상한을 두고, deepening으로 증가한 max_loops도 상한을 넘지 못하게 clamp한다.
+  * `Focus_Node` 고정(집요 추적)
+
+### W3-T2 Contextual Pruning 구현 (벡터 없이)
+
+* (필수) 좌표 태그(상위 16bit 카테고리) 불일치 시 즉시 폐기
+* (필수) Co-occurrence Density(동시출현 밀도) 낮으면 폐기
+* pruning은 “답변 생성”이 아니라 “탐색/베이킹 후보 정리”에만 적용
+
+✅ Week3 Gate
+
+* `test_04_divergence_deepening.py` 통과
+* `test_05_contextual_pruning.py` 통과
+* divergence 발생 시 +2 loop, Focus_Node 고정이 재현됨
+
+---
+
+## Week 4 — (6)(7) Self-Correction/Backtracking + Disambiguation
+
+### W4-T1 L_score(원인→과정→결과 3단) 논리완결 검사
+
+* 부족하면 `IncompleteLogicError` 발생
+
+### W4-T2 Missing Link 핀포인트 재검색 + VoI 비교
+
+* “전체 재탐색” 금지, Missing link만 타겟팅
+* VoI(가치상승) 없으면 physical backtracking(상위 노드로 되돌림)
+
+### W4-T3 Max repairs=2 강제
+
+* 동일 쿼리에서 보정 시도 최대 2회
+* 초과 시 UNKNOWN 반환
+
+### W4-T4 Semantic Disambiguation(동음이의어) 구현
+
+* Context scan: 주변 단어(아이폰/주가 등)로 의미 후보 선택
+* Tag density matching: 상위비트 카테고리 분포로 최적 의미 선택
+* alias와 충돌 시 “disambiguation 우선” 규칙 명시
+
+✅ Week4 Gate
+
+* `test_06_self_correction_backtracking.py` 통과
+* `test_07_semantic_disambiguation.py` 통과
+* “수정 2회 제한 + 되돌림 + 문맥 기반 의미 선택”이 자동 재현
+
+---
+
+## Week 5 — (8)(SSOT) Circuit Breakers + SSOT 정책 + 통합 Gate
+
+### W5-T1 Safety Circuit Breakers 구현
+
+* IGR 모니터링: ΔIGR < 0.05이면 cut-off
+* 탐색 루프 감지: A→B→C→A 발생 시 즉시 탈출/점프
+* max repairs=2는 (6)와 동일 규정으로 재확인
+
+### W5-T2 SSOT 정책 문서화 + 위반 감지 테스트
+
+* `ssot_policy.md`에 아래를 “규정”으로 명문화
+
+  * 관계 payload SSOT: theme__z1.zbin
+  * history SSOT: `slots.log`
+  * payload SSOT: `.zbin`
+  * acceleration cache는 SSOT 아님
+* SSOT 위반(동일 사실이 서로 다른 SSOT에서 불일치) 시 READ_ONLY/FAIL 정책
+
+### W5-T3 Phase1 통합(agent 파이프라인) + 결정론 통합 테스트
+
+- 파이프라인 실행 순서 SSOT는 세부정보.txt의 #10 Agent Pipeline을 따른다(세부일정의 목록은 요약).
+
+* agent 실행 흐름:
+
+1. canonicalize
+2. alias resolve
+- alias-resolve는 표면형 통합(동일개체 표기) 만 수행한다.
+엔티티 추출/중요도는 stats.log 기반 IDF만 사용하며, alias 테이블은 중요도 계산에 영향 금지.
+3. extract entities
+4. compute IDF / Mass
+5. compute Cs (Complexity Score)
+6. router.route(...)로 RouteDecision.target_category_hi16 확정 (SSOT)
+7. apply gating (max_loops/depth/AutoGap)
+8. semantic disambiguation은 “의미 선택/그래프 진입점·경로 필터링”에만 사용 (RouteDecision 불변)
+9. warm-up (blackhole → bake)
+10. build_graph
+11. divergence handling
+12. pruning
+13. correction/backtracking
+14. safety breakers
+15. return result / UNKNOWN
+
+✅ Week5 Gate (Phase1 최종 Gate)
+
+* `test_08_safety_circuit_breakers.py` 통과
+* `test_09_ssot_policy.py` 통과
+* `test_10_phase1_integration.py` 통과
+* 동일 입력 10,000회 반복 시 결과/경로/근거 결정론 유지(비트 수준까지는 Phase4에서 강화하되, Phase1에서도 최소 결정론 보장)
+
+---
+
+# 3. Phase1 완료 산출물
+
+* Phase1 통합 실행 스크립트(예: `tools/phase1_run.py`)
+* Phase1 결과 스냅샷(골든 케이스 50~200개)
+* Phase1 회귀 테스트 묶음(위 tests/phase1 전부)
+
+---
+
+# 4. 금지사항(강제)
+
+* embeddings/vector DB/LSH/ANN 금지
+* 근거 없는 답 생성 금지(UNKNOWN 우선)
+* 전체 재탐색 남발 금지(핀포인트 재검색만)

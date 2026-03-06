@@ -1,0 +1,80 @@
+{
+  "version": "goal2_product_bindings_v1",
+  "generated": "2026-02-19T08:04:14.347347Z",
+  "note": "Fill all REQUIRED fields before enabling gates. EXAMPLE values are NOT authoritative unless you adopt them explicitly.",
+  "REQUIRED": {
+    "url_canonicalization_v1": {
+      "lowercase_scheme_host": true,
+      "remove_fragment": true,
+      "trailing_slash_policy": "[REFERENCE_REQUIRED]",
+      "default_port_normalization": true,
+      "query_param_policy": {
+        "deny_prefixes": [
+          "utm_",
+          "gclid",
+          "fbclid"
+        ],
+        "allowlist": "[REFERENCE_REQUIRED]"
+      }
+    },
+    "fetch_policy_v1": {
+      "headers": {
+        "User-Agent": "[REFERENCE_REQUIRED]",
+        "Accept-Language": "[REFERENCE_REQUIRED]",
+        "Accept": "[REFERENCE_REQUIRED]"
+      },
+      "timeout_seconds": "[REFERENCE_REQUIRED]",
+      "retries": "[REFERENCE_REQUIRED]",
+      "redirect_max": "[REFERENCE_REQUIRED]",
+      "backoff_seconds": "[REFERENCE_REQUIRED]"
+    },
+    "ingest_profiles": {
+      "DEFAULT_PROFILE_V1": {
+        "tag_blacklist": [
+          "script",
+          "style",
+          "nav",
+          "aside",
+          "footer",
+          "noscript",
+          "svg",
+          "canvas",
+          "form"
+        ],
+        "class_id_substring_blacklist": [
+          "ad",
+          "ads",
+          "banner",
+          "promo",
+          "cookie",
+          "subscribe",
+          "newsletter",
+          "login",
+          "modal"
+        ],
+        "dom_traversal": "DFS_LTR",
+        "paragraph_delimiter": "\\n\\n"
+      }
+    },
+    "sentence_segmentation_v1": {
+      "delimiters": [
+        ".",
+        "?",
+        "!",
+        "\\n\\n"
+      ],
+      "decimal_exception_regex": "\\\\d+\\\\.\\\\d+",
+      "abbreviation_list": "[REFERENCE_REQUIRED]"
+    },
+    "unit_date_normalization_v1": {
+      "unit_scales": "[REFERENCE_REQUIRED]",
+      "accepted_date_formats": "[REFERENCE_REQUIRED]",
+      "relative_date_policy": "[REFERENCE_REQUIRED]"
+    },
+    "source_reliability_table_v1": "[REFERENCE_REQUIRED]",
+    "epistemic_scoring_v1": "[REFERENCE_REQUIRED]",
+    "recheck_intervals_v1": "[REFERENCE_REQUIRED]",
+    "budget_policy_v1": "[REFERENCE_REQUIRED]",
+    "global_recognition_algo_v1": "[REFERENCE_REQUIRED]"
+  }
+}

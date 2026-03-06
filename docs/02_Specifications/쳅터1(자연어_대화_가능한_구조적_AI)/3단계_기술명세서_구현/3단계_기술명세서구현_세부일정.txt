@@ -1,0 +1,226 @@
+## 3단계_기술명세서_구현_세부일정.txt
+
+Phase 3: 초감각 인터페이스 및 자율 진화
+총 기간: 5주
+
+
+목표:
+
+1. 0.01초 Reflex 응답 계층 구현
+2. Idle-time 자율 학습(Farmer) 엔진 구현
+3. LLM 환각 원천 차단 Translator 구현
+4. 프로토콜 자율 확장 체계 완성
+5. A-Channel 신뢰도 스펙트럼 완전 적용
+
+---
+
+## Week 1 — Zero-Latency Reflex Core 구축
+* 구현 파일: reflex.py, reflex.png
+
+
+1-1. reflex 전용 Shard 구조 정의
+
+* reflex.png 전용 샤드 분리
+* 시스템 부팅 시 전량 RAM 로드
+* In-Memory Dictionary 구조 확정
+
+1-2. SHA-256 Lookup 매칭 엔진
+
+* 질문 입력 → SHA-256 해시
+* 메모리 키 매칭 O(1) 보장
+* 정확도 ≥ 99% 조건 정의 (세부정보/기술명세서 기준 동기화)
+
+1-3. Reflex Bypass 조건 고정
+
+* A ≥ 0xE0
+* Layer 0 또는 Layer 1 출처
+* Evidence Citation 존재
+* 세 조건 모두 만족 시 Reasoner 우회
+* Accuracy ≥ 99% (미달 시 Reflex Bypass 금지, Reasoner 강제 위임)
+
+1-4. Short-term Context Ring
+
+* reflex.png 상단 0~100 라인은 Ring Buffer 인덱스(포인터) 영역으로 할당
+* Ring Buffer 문맥 윈도우는 최근 10턴으로 고정한다.
+※ 0~100 라인은 “저장 가능한 인덱스 슬롯(용량)”이며, 활성 조회/대명사 해석에 사용되는 윈도우는 항상 최근 10턴만 사용한다(나머지는 순환 덮어쓰기/예약 영역).
+* 최근 10턴 문맥은 RAM 링버퍼에 캐시(휘발)하되, **SSOT는 Z-Shard(.zbin) payload의 문맥 레코드**이다. 기록은 **응답 종료 후 비동기 append-only**로 수행할 수 있으며(성능 최적화), **서비스 응답 경로에서는 디스크 I/O를 하지 않는다.**
+※ 동일 세션 내 다음 요청이 들어오기 전, 직전 응답의 context 레코드는 반드시 메모리 버퍼에 존재해야 한다. (디스크 flush는 비동기 허용)
+* 대명사 해석은 RAM 링버퍼 포인터를 우선 사용하되, 포인터가 가리키는 문맥 레코드는 디스크 I/O 없이(RAM 캐시/프리로드) 조회한다.
+※ 포인터(reflex.png) 갱신은 해당 Z-Shard 문맥 레코드 append가 ‘완료/검증(checksum)’된 뒤에만 수행한다. (미완료 시 포인터 갱신 금지)
+
+Gate:
+
+* 조건 미충족 시 Reasoner 경로로 정상 위임
+* Gate 통과 증거는 junit.xml / pytest-report.json / coverage.xml / manifest.json(각 SHA-256 포함) 4종 아티팩트로만 인정한다.
+* Reflex SLO(평균 ≤ 0.01초, p99 ≤ 0.02초)는 bench 결과물로만 측정/제출하며, CI Gate에서는 시간 기반 assert를 금지한다(플래키 방지).
+---
+
+## Week 2 — Real-time Promotion Loop
+
+2-1. 승격 트리거 로직
+
+* A ≥ 0xE0 AND (Layer 0 또는 Layer 1 출처) AND Evidence Citation 존재
+* 유저 피드백은 보조 신호
+
+2-2. In-Memory 즉시 등재
+
+* Q&A의 (hash → answer_slot_id / head_slot_id) 인덱스를 reflex.png에 실시간 추가
+* SSOT는 Z-Shard payload. Reflex 응답은 ‘RAM answer cache(문장 완성본)’로 즉시 반환하고, cache에는 해당 slot_id/checksum을 붙여 무결성만 검증한다.
+* RAM answer cache는 성능 최적화용 옵션(비SSOT) 이며, 정합성 기준은 Z-Shard payload + checksum 이다. 캐시는 부팅 시 폐기/재구성 가능해야 한다.
+* RAM answer cache(문장 완성본)는 반드시 Z-Shard payload에 저장된 answer_slot_id의 “검증된 최종 답변”에서만 적재되며, 캐시 단독 생성(LLM 즉흥 생성/외부텍스트 주입)은 금지한다.
+* 다음 질의부터 Bypass 가능
+* RAM 인덱스 갱신 후, reflex.png에도 **Safe-Write로 동기화**하여 재부팅 후에도 승격 상태가 유지되게 한다.
+※ 이 Safe-Write 동기화는 응답 반환 이후(post-response) 비동기 작업으로 수행하며, **Reflex SLO 측정 구간(조회/응답 경로)**에는 포함되지 않는다.
+
+2-3. 승격 안전장치
+
+* 잘못된 자동 등재 방지
+* 동일 질문 중복 저장 금지
+
+Gate:
+
+* 승격 이후 동일 질문에 대해, Reflex SLO(평균 ≤ 0.01초, p99 ≤ 0.02초) 만족 여부는 bench 결과물로만 확인(시간 기반 assert 금지)
+* 잘못된 Reflex 등록 0건
+
+---
+
+## Week 3 — Core B: The Farmer (자율 학습 엔진)
+* 구현 파일: agent_parts/core.py, baker.py
+
+
+
+3-1. Gap Discovery 엔진
+
+* 그래프 분석(인덱스는 PNG, 관계/속성은 Z-Shard 로드 기반)
+* Edge 부족 테마 탐색
+* Curiosity Queue 생성
+
+3-2. Idle-time Baking
+
+* CPU 점유율 기준 Idle 판단
+* 백그라운드 Web 탐색 및 베이킹
+
+3-3. Task Interrupt Protocol
+
+* 유저 입력 감지 즉시 Safe Pause
+* 모든 리소스 Core A로 양보
+* 응답 완료 후 작업 재개
+
+Gate:
+
+* 유저 입력 시 Farmer 100% 중단
+* 유휴 시간에만 학습 수행
+
+---
+
+## Week 4 — Strict Translator & JSON Lockdown
+* 구현 파일: agent.py, packets.py
+
+
+4-1. Logic_Map JSON 변환기
+
+* R/A/G 값 구조화
+* JSON Schema 고정
+* (단, meta.schema_version은 Phase3 내부 원본 Logic_Map에 한해 허용한다. Phase5로 전달되는 ExportV5에는 포함 금지(정규화 단계에서 제거). 그 외 미정의 필드는 “스키마 위반”으로 즉시 Abort한다.)
+* 자연어 텍스트 입력 금지
+
+4-2. Strict Persona 강제
+
+* "너는 사고하지 않는다" 시스템 프롬프트 고정
+* JSON 외 정보 사용 금지
+
+4-3. 정보 독점 공급
+
+* 질문 주제에 맞는 경로만 LLM에 전달
+* 비관련 경로 차단
+* 예: 질문이 "부작용"이면 NEGATIVE_EFFECT(0x22) 경로만 전달, 긍정 경로 차단
+
+4-4. Translator 분리 구조
+
+* Core A = Reasoner
+* Translator = 문장 조립기
+* 역할 분리 불변화
+
+4-5. LLM 출력 검증(anti-hallucination)
+* LLM 출력이 Logic_Map(JSON)에 없는 신규 사실/엔티티/근거를 추가하면 즉시 폐기
+* 재시도 1회
+* 실패 시 UNKNOWN 반환
+
+Gate:
+
+* JSON 외 입력 차단
+* Hallucination 0건
+* Gate 통과 증거는 junit.xml / pytest-report.json / coverage.xml / manifest.json(각 SHA-256 포함) 4종 아티팩트로만 인정한다.
+---
+
+## Week 5 — Self-Evolving Schema + Truth Spectrum
+* 구현 파일: packets.py, Protocol_Registry, agent.py(톤/감쇠·승격/강등 적용은 응답 단계/Translator 연계)
+주의: packets.py는 타 단계(Entropy Physics/A-Channel 감쇠 등)와 공유되는 파일이므로, 기존 규격/함수/상수는 삭제·변경하지 말고 “Protocol_Registry 관련 코드만 추가(append)”한다.
+- SSOT: A-Channel 구간/Enum 정의는 packets.py(규격)이며, 감쇠(λ)/톤/승격·강등의 “판정+응답 반영” 최종 책임은 agent.py(응답 단계)이다.
+- 구현 순서: (1) packets.py Enum/구간 고정 → (2) Protocol_Registry 등록/중복방지 → (3) 승격·강등 시 A값 변경 → (4) agent.py가 A값에 따라 λ/톤을 적용해 응답에 반영.
+
+5-1. RGBA 논리 레지스터 Enum 고정
+
+* R 영역 0x00~0x7F 인간 정의
+* 0x80~0xFF AI 자율 확장 영역
+* G/B/A 채널은 Enum 고정(자율 확장 금지)
+* packets.py에 하드코딩
+* R(Relation) 코드 예시(명세서 동기화): 0x01=CAUSE, 0x22=NEGATIVE_EFFECT, 0x60=IS_A, 0x80~0xFF=AI_AUTO_ALLOCATED
+
+5-2. Dynamic Protocol Registry
+
+* AI가 신규 관계 발견 시 0x8X 코드 할당
+* 예시: 0x8A = Rivalry(경쟁 관계) 할당 → Protocol_Registry에 기록
+* Protocol_Registry에 기록
+* 중복 코드 충돌 방지
+
+5-3. A-Channel 4단계 스펙트럼 구현
+
+* Rumor (0x01~0x7F)
+* Unconfirmed (0x80~0xBF)
+* Fact (0xC0~0xFE)
+* Absolute Truth (0xFF)
+필수: Truth Spectrum은 (내부 A-Channel 판정/갱신)만으로 끝나면 FAIL이며, 반드시 (응답 문장 톤/접두어/단정성)까지 반영되어야 완료다.
+
+5-4. Tone Enforcement
+
+* Rumor: "확인되지 않았으나"
+* Unconfirmed: "보도에 따르면"
+* Fact: 단정형
+* Absolute Truth: 감쇠 없음
+
+5-4-1. A-Channel Decay(λ) Enforcement
+* Rumor: λ_fast 적용(빠른 풍화)
+* Unconfirmed: λ_mid 적용
+* Fact: λ_slow 적용(느린 풍화)
+* Absolute Truth: λ = 0 (감쇠 없음)
+* 승격 또는 강등 발생 시, 해당 노드의 감쇠 정책과 어조 정책을 즉시 변경한다.
+
+5-5. Promotion & Demotion 프로토콜
+
+* Farmer 교차 검증 성공 시 승격
+* 반박 증거 발견 시 강등
+* 삭제 시: “A=0x00(NULL/INACTIVE)”로 추론 입력에서 제외하되, 삭제(Tombstone) 판정은 별도 삭제 플래그/정책으로 구분한다.
+Gate:
+
+* A-Channel 구간별 어조 자동 적용
+* 승격/강등 로직 정상 작동
+* [TEST-TS-1] 근거 없는 경우(Logic_Map evidence 비어있음) → UNKNOWN 반환 + Rumor/Unconfirmed 톤으로도 “단정 금지”
+* [TEST-TS-2] 동일 내용에서 A=0x7F(Rumor) vs A=0xC0(Fact) → 접두어/단정 어조가 정확히 달라지고, 응답 문자열에 실제 반영됨
+* [TEST-TS-3] 승격/강등 이벤트 발생 시 → (a) A값 변경, (b) λ 정책 변경, (c) 톤 정책 변경이 “동일 트랜잭션/동일 응답”에서 즉시 반영됨
+
+---
+
+## Phase 3 최종 Gate 조건
+
+1. Reflex는 “Reasoner 우회 조건(A≥0xE0, Layer0/1, Evidence, Accuracy≥99%)을 만족할 때만” 우회하며, 응답 경로에서 디스크 I/O를 하지 않는다. (성능 수치는 별도 bench 아티팩트로 측정/제출)
+2. Bypass 조건(Accuracy ≥ 99% 포함) 충족 시에만 작동
+3. Farmer는 Idle 상태에서만 동작
+4. Task Interrupt 100% 보장 (유저 입력 감지 시 “루프 1회/틱 1회 이내” Safe Pause → Core A 양보가 완료되어야 함. 시간(ms) 측정은 Phase 7 벤치에서만 수행)
+5. LLM은 JSON 외 데이터 접근 불가
+6. 신규 프로토콜 코드 충돌 0건
+7. A-Channel 4단계 스펙트럼 완전 적용
+8. Hallucination 0건
+9. Reflex 성능(p99 ≤ 0.02s)은 Phase 3에서 ‘bench 결과물’로만 제출하고, CI Gate에서는 시간 단정 테스트를 금지한다(플래키 방지).
+10. 위 1~9의 충족 증거는 junit.xml / pytest-report.json / coverage.xml / manifest.json(각 SHA-256 포함) 제출이 필수이며, 누락 시 통과 주장은 무효다.
+

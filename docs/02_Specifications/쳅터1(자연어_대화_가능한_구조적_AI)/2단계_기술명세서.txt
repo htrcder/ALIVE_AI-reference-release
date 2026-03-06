@@ -1,0 +1,214 @@
+### **Phase 2: 영구적 물리 기억 및 도식화 (2단계_기술 명세서)**
+
+이 단계의 핵심 목표는 **"1억 개 이상의 데이터를 실효적 O(1) (수학적 O(k) 상한) 속도로 찾아내는 수학적 좌표계와, 스스로 관리되는 생명력을 가진 저장소"**를 만드는 것입니다.
+
+#### **1. 무한 캔버스 및 오토 샤딩 (Infinite Canvas & Auto-Sharding)**
+하나의 PNG 파일 용량 한계(약 10MB)를 극복하고, 물리적으로 나뉜 파일들을 논리적으로 하나의 거대한 우주처럼 연결하는 기술입니다.
+*   **구현 파일:** `vaults.py`, `pngkv.py`, `config.py`
+*   **기술 원리:**
+1.  **세포 분열 및 확장 (The Mitosis & Expansion):**
+        * **1차 방어 (Lane Expansion):** 데이터 충돌 시 우선 `Lane`을 확장하여 같은 파일 내에서 수용합니다. (Max 16 Lanes).
+        * **2차 분열 (Shard Split):** Lane이 꽉 차거나 파일 크기가 `config.SHARD_MAX_BYTES`(10MB)를 초과하면, 그때 비로소 `theme__s1.png`처럼 새 파일을 생성하고 데이터를 이관합니다.
+        * **저장 포맷:** 논리적 데이터(RGBA)는 **Z-Shard Payload**에 각인되고, PNG 픽셀에는 해당 좌표의 **`Head_Slot_ID` (32-bit Index)**만 기록됩니다.
+    2.  **글로벌 오프셋 (Global Offset Mapping):** 물리적으로 파일이 쪼개져 있어도 AI는 이를 하나의 좌표계로 인식해야 합니다.
+        *   공식: $Global\_X = (Tile\_ID \times 10,000) + Local\_x$.
+		Local_x는 0..9999 범위로 고정(타일 폭=10000). 범위를 벗어나면 Tile 전환 또는 Shard Split로 처리하며, 10000 이상 값을 그대로 Global_X에 넣는 것을 금지한다.
+    3.  **심리스 라우팅 (Seamless Routing):** 탐색기가 특정 좌표를 요청하면, 시스템은 이 좌표가 어느 샤드(파일)에 있는지 인덱스를 통해 즉시 계산하여 해당 파일을 로드합니다. 경계선을 넘나들 때 끊김이 없어야 합니다.
+#### **[특수 최적화] 슈퍼 노드 캐싱 (Super Node Caching)**
+* **개념:** "트럼프 좌표는 관세, 가족 등 수만 개와 연결된 교차로."
+* **작동 원리:** 연결된 엣지(Edge)의 수가 1,000개를 초과하는 좌표(Node)를 **'허브(Hub)'**로 지정합니다.
+* **액션:** 허브 노드의 데이터는 디스크(PNG)가 아닌 **RAM 상의 `Hub_Cache` 영역**에 상주(Pinning)시킵니다.
+* **효과:** 탐색기가 트럼프 같은 거대 키워드를 밟았을 때 발생하는 병목 현상(I/O Delay)을 0으로 만듭니다.
+
+#### **2. 궤도 결정론 (Orbital Determinism)**
+데이터를 무작위로 저장하지 않고, 테마(주제)별로 고유한 수학적 함수 궤도 위에 강제로 배치하여 **검색(Search) 과정을 좌표 계산(Calculation)으로 대체**하는 핵심 기술입니다.
+*   **구현 파일:** `formula.py`, `router.py`
+*   **기술 원리:**
+    1.  **테마 궤도 함수:** 텍스트(예: "Samsung")를 입력받으면 해시 함수를 통해 고유한 기울기($Slope$)와 절편($Bias$)을 산출합니다.
+        *   공식: $y = (Slope \times x + Bias) \pmod{Height}$.
+        *   $Slope = (Hash(Theme) \% \text{Max\_Orbits}) + 1$.
+    2.  **영토 배타성 (Territorial Exclusion):** 데이터를 저장할 때, 해당 데이터가 이 궤도 함수 위에 있는지 검증합니다. 만약 "정치" 궤도($y=3x+1$)에 "아이돌" 데이터가 들어오면, 물리적으로 저장을 거부하고 올바른 궤도로 튕겨냅니다(Rerouting).
+    3.  **테마 교점 연산:** 서로 다른 두 테마(예: 정치 vs 경제)의 궤도 함수를 연립방정식으로 풀어, 두 지식이 물리적으로 만나는 **'교차점(Intersection)'**을 계산해냅니다. 이곳이 바로 새로운 통찰이 발견되는 지점입니다.
+
+#### **3. 모듈로 적층 및 물리적 인덱싱 (Modulo Stacking & Physical Indexing)**
+물리적 좌표 $(x, y)$가 겹칠 경우, PNG 픽셀은 데이터를 담는 그릇이 아니라 **'Z-Shard의 주소를 가리키는 이정표'** 역할을 합니다.
+* **Pixel Structure (Index Layer):**
+    * PNG의 각 픽셀(RGBA 32bit)은 색상이 아닌 **`Head_Slot_ID` (32-bit Unsigned Integer)**로 해석됩니다.
+    * **[불변 규칙]:** PNG 내부에는 논리 데이터(색상/신뢰도)가 절대 저장되지 않습니다. 오직 인덱스만 존재합니다.
+    * `0x00000000`: 데이터 없음 (Empty).
+    * `Slot_ID > 0`: 레지스트리의 `Offset_Table`을 통해 실제 64-bit 주소로 변환됩니다.
+* **Address Translation (32bit $\to$ 64bit):**
+    * **Problem:** PNG 픽셀은 32bit지만, Z-Shard 주소는 64bit입니다.
+    * **Solution:** `Registry`가 `Slot_ID`와 `Real_64bit_Offset`을 매핑하는 테이블을 관리합니다.
+    * **Flow**: PNG(x,y,lane) → Slot_ID → Registry.lookup(Slot_ID) → Z-Bin Offset → Data Load
+* **Data Storage (SSOT):**
+    * 실제 논리 데이터(RGBA 프로토콜: $R$=관계, $G$=결속, $A$=신뢰)는 모두 **`.zbin` (Z-Shard)의 Payload 내부**에만 존재합니다.
+
+#### **4. 의미론적 좌표 태깅 (Semantic Coordinate Tagging)**
+$X, Y$ 좌표의 숫자 자체를 데이터의 속성을 나타내는 태그(Tag)로 활용하여, 데이터를 읽어보지 않고도 성격을 파악하는 기술입니다.
+*   **구현 파일:** `formula.py`, `config.py`
+*   **기술 원리:**
+    1.  **64비트 좌표 체계:** $X$ 좌표를 단순한 위치가 아니라 비트 단위로 쪼개어 의미를 부여합니다.
+        *   **상위 16bit:** 대분류 카테고리 (0x01: 경제, 0x02: 정치...).
+        *   **중위 16bit:** 타임 버킷 (연도/월).
+        *   **하위 32bit:** 엔티티 고유 해시.
+    2.  **비트와이즈 스킵 (Bitwise Skip):** AI가 탐색할 때 상위 비트만 읽어서 "이건 2020년 이전 데이터네"라고 판단하면, 하위 데이터를 로드하지 않고 즉시 건너뛰어 연산 속도를 극대화합니다.
+
+#### **5. 시간의 물리와 지식의 풍화 (Entropy Physics & Restoration)**
+데이터에 '시간' 개념을 도입하여, 오래된 정보는 흐릿해지고 미래의 정보는 때가 되면 깨어나게 하는 생명력을 불어넣습니다.
+*   **구현 파일:** `packets.py`, `store.py`
+*   **기술 원리:**
+    1.  **엔트로피 감쇠 ($\lambda$ Decay):** 데이터를 읽을 때, 저장 시점($t_{bake}$)과 현재 시점($t_{now}$)의 차이에 따라 신뢰도($A$채널)를 수학적으로 깎아내립니다.
+        *   공식: $Score_{new} = Score_{old} \times e^{-\lambda(t_{now} - t_{bake})}$.
+        *   테마별 차등: 정치는 빠르게($\lambda=0.5$), 역사는 느리게($\lambda=0.001$) 부패합니다.
+    2.  **미래 트리거 (Future Trigger):** "2026년 선거" 같은 데이터는 `FLAG_PENDING` 상태로 잠가두었다가, 시간이 되면($t_{now} \ge t_{target}$) 스스로 활성화(Active)되어 답변에 등장합니다.
+    3.  **수학적 복원 (Restoration):** 픽셀 데이터가 깨졌을 때, 해당 테마의 궤도 함수($y=ax+b$)를 역산하거나 주변 픽셀의 평균값을 구해 데이터를 수학적으로 복구합니다.
+
+
+### **[Phase 2 부록: 스토리지 물리 헌법 (Storage Constitution)]**
+#### **1. Z-Shard 물리 규격: 64-bit 정렬 및 비트 플래그**
+* **파일 포맷:** `.zbin` (Raw Binary, No PNG Header).
+* **할당 정책 (Allocation Policy):**
+    * **Runtime:** **Append-Only (무조건 파일 끝에 추가)**. 빈 공간을 찾지 않음(속도 최우선).
+    * **Maintenance:** 삭제된 공간의 정리(Compaction)는 오직 유휴 시간(Idle)에 `The Farmer`가 수행함.
+* **Z-Node 헤더 구조 (총 24 Bytes - 64bit Alignment 최적화):**
+    * `[Flags (1B)]`: 상태 비트마스크.
+        * `Bit 0 (0x01)`: **ACTIVE** (살아있는 데이터).
+        * `Bit 1 (0x02)`: **DELETED** (Tombstone - 삭제 마킹).
+        * `Bit 2 (0x04)`: **COMPRESSED** (Snappy/LZ4 압축됨).
+        * `Bit 3 (0x08)`: **ENCRYPTED** (암호화됨).
+    * `[Reserved (7B)]`: 0x00 (메모리 정렬 및 미래 확장용).
+    * `[Data_Len (4B)]`: **Unsigned Int (Max 4GB)**. (3B 제약 폐기).
+    * `[Next_Offset (8B)]`: 다음 노드 절대 주소 (0 = Chain End).
+    * `[Checksum (4B)]`: CRC32
+    * Checksum CRC32는 (Checksum 필드를 0으로 둔 헤더 + Payload) 바이트열로 계산한다.
+    * **Payload:** `[Data (N Bytes)]`.
+* **Depth Limit:** 픽셀당 최대 50개 (Z-Chain length 상한).
+    * Z-Chain: 디스크 기반 연결 리스트로, Depth 상한 50을 엄격히 준수한다. 
+    * Hub Cache: RAM 기반 자료구조로, 1,000개 이상의 엣지를 상시 유지하며 Z-Chain의 제약을 받지 않는다. 
+
+
+#### **2. 무결성 검증 표준 (CRC32 Standard)**
+* **알고리즘:** `CRC32(Header_with_Zero_Checksum_Field + Payload)` 방식을 유일한 표준으로 사용합니다.
+
+#### **3. 성능 및 확장성 불변식 (Scalability Invariants)**
+**수정 사항:** Lane 상한선 설정, 검색 루프 정의.
+* **Lane 확장 및 제한 (Lane Expansion Limit):**
+* **Trigger:** 특정 좌표 $(x, y)$의 Depth >= 50 (즉, Depth == 50 상태에서 새 노드 추가 시도 시).
+* **Action:** `Lane_ID += 1`.
+* **Hard Limit:** `Lane_ID`가 **16(시스템 상한)**에 도달하면, 더 이상 Lane을 늘리지 않고 **Shard Split (테마 파일 분리)**을 강제 트리거함. (무한 조회 방지).
+* **조회 규칙 (Read Protocol):**
+* 탐색기는 `Lane_0`부터 `Registry.Lane_Count`까지 순차/병렬 조회한다.
+* `Next_Offset`을 따라가되, `Flags & DELETED`인 노드는 즉시 건너뛴다(Skip).
+
+#### **4. 데이터 무결성: 원자적 커밋과 내구성 (Atomic Durability)**
+**수정 사항:** `fsync` 강제, 디렉터리 동기화.
+* **저장 파이프라인 (The Safe-Write Protocol):**
+1. **Write:** 데이터  `temp_file`에 기록.
+2. **Sync Data:** `fsync(temp_file)` 호출 (디스크 플래터/NAND에 물리적 각인 보장).
+3. **Rename:** `os.rename(temp_file, target_file)` (원자적 교체).
+4. **Sync Dir:** `fsync(parent_directory)` 호출 (메타데이터 갱신 보장).
+* **효과:** 전원 코드를 뽑아도 데이터는 "저장되었거나, 아예 없거나" 둘 중 하나임. (깨진 파일 0%).
+
+#### **5. 레지스트리(캐시/체크포인트): 버전 관리 및 스냅샷 (Registry Governance)**
+master_registry.json은 부팅 가속용 캐시/체크포인트이며, 불일치 시 slots.log replay 결과가 최종 진실(SSOT)이다.
+**수정 사항:** 버전 넘버링, 백업 유지.
+* **파일:** `master_registry.json`
+* **구조:**
+```json
+{
+  "checksum_sha256": "...",
+  "version": 1024,  // Monotonic Increasing ID,
+  "timestamp": 1709...,
+  "global_lane_counts": { "theme_A": 2, "theme_B": 0 },
+  "shard_map": { ... },
+  "custom_protocols": { "0x81": "Generic_Cause" }
+}
+
+- checksum 알고리즘: SHA-256 (hex, lowercase)
+- checksum 대상: checksum 필드를 제외한 전체 JSON
+- canonical JSON 규칙: UTF-8 + 키 정렬 + separators=",:"
+
+```
+* **갱신 규칙:**
+* 항상 `master_registry.json.bak` (직전 버전)을 유지한다.
+* 읽기 시 `Checksum` 실패하면 `.bak`으로 즉시 롤백(Rollback)한다.
+* **Safe-Write 불변:** `master_registry.json`의 갱신 또한 **The Safe-Write Protocol (temp $\to$ fsync $\to$ rename $\to$ dir_fsync)**을 동일하게 적용하여 원자성을 보장합니다.
+
+
+#### **6. 보안 및 운영 모드 (Operational Security)**
+- Phase 2 구현 범위는 PROD_MODE / DEV_MODE 플래그 및DEV_MODE 경고 로그 출력까지로 제한한다.
+- quarantine 디렉터리 권한 격리(chmod 000) 및 Audit Agent 전용 접근 통제는 Phase 4(보안 단계)에서 구현한다.
+- Phase 2에서는 관련 규칙을 문서상으로만 예약(Reserved)하며,실제 디렉터리 권한 제어 및 별도 Agent는 구현하지 않는다.
+
+
+#### [추가 부록: 물리적 제약 및 동시성 규약 (Engineering Constraints)]
+1. 검색 속도의 수학적 정의 (O(k)):
+   - 이 시스템의 O(1)은 수학적 상수 시간이 아닌, 상한선이 있는 O(k)로 정의한다.
+   - k_max (Lane Limit): 16 (한 좌표당 최대 16개 샤드까지만 조회).
+   - Depth Limit: 50 (한 픽셀당 최대 50개 리스트 아이템).
+   - 결론: 최악의 경우에도 조회 횟수는 16 * 50 = 800회(메모리 연산)를 넘지 않음을 보장한다.
+
+2. 동시성 제어 (Concurrency & Lock):
+   - File Lock: 'flock' (Linux) 또는 'LockFile' (Windows)을 사용하여 원자적 쓰기를 보장한다.
+   - Backoff Protocol: 락 획득 실패 시, 0.01초 대기 후 재시도하며 최대 5회 시도 후 'WriteError'를 리턴한다.
+
+#### **3. 운영 및 장애 대응 규격 (Operational Specs)**
+* **메모리 퇴거 정책 (Eviction Policy):** `Reflex In-Memory Shard`는 `config.MAX_RAM_USAGE`(예: 4GB) 도달 시 **LRU (Least Recently Used)** 알고리즘에 따라 오랫동안 조회되지 않은 키부터 삭제합니다.
+* **저장소 저널링 (Write-Ahead Safety):** `.zbin` 파일은 Append-Only 특성상 그 자체로 로그 역할을 하지만, 체인 연결(Next_Offset 패치) 중 크래시를 대비해 **`recovery.log`**에 '패치 전 상태'를 기록한 후 작업을 수행합니다. (부팅 시 로그 확인 후 롤백).
+
+#### **4. 원자성 및 슬롯 거버넌스 (Atomicity & Slot Governance)**
+데이터 무결성을 지키기 위한 물리적 연결 프로토콜입니다.
+* **Slot_ID 테이블 저장 (SSOT Hierarchy):**
+    * **Payload SSOT:** .zbin (데이터 실체) 
+    * **Slot/Head History SSOT:** slots.log (연결 변경의 유일한 원천 기록) 
+    * **Acceleration Checkpoint:** master_registry.json (부팅 가속용 스냅샷이며, SSOT가 아님을 명시) 
+    * **Absolute SSOT:** `slots.log` (Append-Only)가 유일한 진실입니다. 모든 슬롯의 Head 변경 내역이 순차 기록됩니다.
+    * **Snapshot:** `master_registry.json`은 가속을 위해 `slots.log`를 병합(Compact)한 **캐시 및 복구용 체크포인트** 역할을 합니다. 부팅 시 `slots.log`를 재생(Replay)하여 최종 상태를 복원합니다.
+    * **Log Compaction & Segment Rolling:** `slots.log`의 무한 증가를 방지하기 위해 크기 또는 시간 기준으로 세그먼트를 분할하며, **최신 Snapshot 이후의 구간만 Replay 대상으로 유지**하여 부팅 속도를 $O(1)$ 수준으로 보장합니다.
+* **Head 갱신 원자성 (CAS Protocol):**
+    * **Target:** CAS는 PNG 픽셀이 아니라, **Registry가 관리하는 `Slot_ID -> Head Offset` 매핑 엔트리**를 대상으로 수행됩니다. (PNG의 Slot_ID는 고정값이며, 실제 Head는 Registry에서 원자적으로 갱신됨).
+    * **Logic:** `if (Current_Registry_Head == Old_Head) then Update(New_Head) else Retry`. (최대 5회 재시도, 실패 시 에러 리턴).
+* **Dangling Node 복구:**
+    * 크래시 복구 시 Z-Shard를 스캔하여, 어떤 Head에서도 도달할 수 없는 **고아 노드(Dangling Node)** 발견 시 Phase 2에서는 Flags |= DELETED 마킹 및 recovery.log 기록까지만 수행한다.
+* **quarantine/으로의 격리(증거 보존) 및 Audit Agent 처리 흐름은 Phase 4에서 구현한다(예약 규칙).
+* **멀티 프로세스 Writer 규격:
+1) 락 획득
+2) CAS 검증: “Old_Head 일치 여부” 확인(불일치면 backoff/retry)
+3) Z-Node append (.zbin)
+4) (Next_Offset 패치가 있으면) recovery.log에 패치 전 상태 기록 → 패치 수행
+5) slots.log append 커밋 (LWW/CRC 포함)
+6) master_registry.json Safe-Write 갱신(스냅샷/가속용)
+7) 락 해제
+
+#### **5. 엔지니어링 세부 규격 (Detailed Engineering Specs)**
+* **slots.log 포맷: [Slot_ID(4B)][New_Head_Offset(8B)][CRC32(4B)][Timestamp(8B)]의 바이너리 레코드 반복 저장.
+* **Replay 규칙: 동일 Slot_ID에 대해 여러 레코드가 있을 경우, 가장 최근(파일 끝)의 레코드를 최종 진실로 간주.
+* **Compaction 규칙: slots.log 크기가 config.LOG_MAX_SIZE 초과 시 현재 상태를 master_registry.json에 덤프하고 로그를 롤링(Rolling).
+* **부분 손상 대응: CRC 실패 지점 발견 시, 해당 지점 이후 로그는 무효화하고 정상 지점까지만 절단(Truncate).
+* **캐시 및 병목 제어: Slot_ID 비트맵 및 빈번한 Head_Offset은 RAM(LRU 캐시)에 상주시켜 Disk I/O 최소화.
+* **성능 병목 제어: 
+     *PNG I/O: Slot_ID 비트맵을 RAM에 상주시켜 픽셀 스캔 속도를 최적화합니다. 	
+     *Registry Lookup: 빈번히 참조되는 Head_Offset은 Registry 내부의 LRU 캐시를 사용하여 Disk I/O를 최소화합니다.
+
+#### **5-1. 로그 무결성 및 리플레이 가이드라인 (Idempotency Rule)**
+시스템 장애 복구 및 데이터 동기화 시 발생할 수 있는 중복 처리 문제를 방지하기 위한 불변 규격입니다.
+* **Last-Write-Wins (LWW):** - `slots.log` 재생(Replay) 시 동일한 `Slot_ID`에 대한 중복 레코드가 발견될 경우, 파일의 가장 마지막(최신 타임스탬프)에 기록된 레코드만을 최종 진실로 승인하고 이전 기록은 무시합니다. 
+    - 이는 분산 환경에서 리더의 로그가 팔로워에게 복제될 때 발생할 수 있는 버전 충돌을 물리적으로 해결하는 표준 프로토콜입니다. 
+* **롤백 순서 (Reverse Rollback):** - `recovery.log`를 이용한 복구 작업 수행 시, 로그에 기록된 순서의 **역순(LIFO: Last-In, First-Out)**으로 작업을 되돌립니다.
+    - 이를 통해 복잡하게 얽힌 Z-Chain의 연결(Next_Offset 패치) 상태를 크래시 발생 직전의 가장 안정적인 지점으로 정확히 회귀시킵니다.
+
+#### 5-2. 데이터 이동 불변성 (Compaction Invariant)
+데이터 최적화(Compaction)나 Lane 확장으로 인해 물리적 주소(`Offset`)가 변경되더라도 다음 논리 속성은 절대 변하지 않아야 합니다.
+* **Layer Preservation:** 데이터가 이동해도 해당 노드의 `Layer 권한(0=Truth, 1=User)` 비트는 원본 그대로 유지되어야 합니다.
+* **Pointer Update:** 데이터 이동 완료 전, `slots.log`에 새로운 주소로의 `Atomic Switch`가 먼저 기록되어야 합니다. (이동 중 참조 오류 방지).
+
+
+
+
+**필수 통과 테스트 (Acceptance Tests)**
+다음 테스트를 100% 통과해야 엔진 릴리즈가 가능합니다.
+1.  **Bit-Rot Test:** 임의의 Z-Node 1비트를 조작했을 때 `CRC32` 에러가 즉시 발생하는가?
+2. **Chain-Walking Test:** 총 10만 개 노드 규모의 워크로드를 생성하되, 단일 (x,y,lane) Z-Chain 길이는 Depth Limit(≤50)을 절대 넘기지 않는 조건에서 끊김 없이 순회·검증되는가?
+3.  **Split Integrity:** `Shard Split` 발생 후, 기존 데이터와 새 데이터의 $(x,y)$ 좌표 매핑이 유지되는가?
+4.  **Power-Off Simulation:** 쓰기 작업 도중 프로세스를 강제 종료(Kill)하고 재시작했을 때, 파일이 깨지지 않고 마지막 유효 상태로 복구되는가?

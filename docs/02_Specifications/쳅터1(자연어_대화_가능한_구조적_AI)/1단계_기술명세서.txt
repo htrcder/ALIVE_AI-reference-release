@@ -1,0 +1,90 @@
+
+### **Phase 1: 입력 분석 및 탐색 전략 (1단계_기술 명세서)**
+
+이 단계의 핵심 목표는 **"질문의 무게를 저울질하고(Gating), 답변 전 지식을 평탄화하며(Warm-up), 모순을 발견하면 집요하게 추적(Deepening)하는 지능형 에이전트"**를 `agent.py`, `router.py`, `reasoner.py`에 구현하는 것입니다.
+
+#### **1. 인지적 동적 게이팅 (Cognitive Dynamic Gating)**
+질문의 복잡도를 수학적으로 계산하여 리소스 투입량을 0%에서 200%까지 조절하는 기술입니다.
+*   **구현 파일:** `router.py`
+*   **기술 원리:**
+    1.  **Complexity Score ($C_s$) 산출:** 질문에 포함된 엔티티들의 IDF(역문서 빈도) 가중치 합과 문장 구조의 복잡성을 $0.0 \sim 1.0$ 사이의 점수로 환산합니다.
+    2.  **리소스 배분 로직:**
+        *   **반사 구간 ($C_s < 0.2$):** "안녕", "고마워" 등. $\to$ `max_loops = 0`, `AutoGap = False`. 그래프 탐색을 아예 생략하고 캐시된 단기 기억에서 즉답.
+- 캐시 미스이면 즉시 UNKNOWN을 반환하며 warm-up/build_graph/pruning/correction/disambiguation은 실행하지 않는다.
+        *   **표준 구간 ($0.2 \le C_s \le 0.7$):** 일반적인 정보 검색. $\to$ 기본값 `max_loops = 4` 유지.
+        *   **심화 구간 ($C_s > 0.7$):** "트럼프 관세의 경제적 여파" 등 복합 질문. $\to$ `max_loops`를 2배(최대 8회)로 늘리고, 탐색 깊이(Depth)를 강제로 +1 확장.
+
+#### **2. 통계적 엔티티 추출 및 가변 탐색 (Statistical Entity Extraction)**
+사전(Dictionary) 없이 전체 데이터의 통계(IDF)를 기반으로 중요 단어를 찾아내고, 단어의 희귀도에 따라 탐색 깊이를 다르게 설정하는 기술입니다.
+*   **구현 파일:** `extract.py`, `agent.py`
+*   **기술 원리:**
+    1.  **Global IDF 활용:** 단어의 중요도($Mass$)를 고정된 값이 아닌, 전체 문서 빈도에 기반한 로그 함수로 계산합니다.
+        *   $Mass(word) = \ln(\frac{\text{Total\_Documents}}{1 + \text{Document\_Frequency(word)}})$.
+    2.  **가변 깊이 공식 ($Dynamic Depth$):**
+        *   $Depth = \log(\text{Global\_IDF}) \times \alpha$.
+        *   희귀한 단어일수록 더 깊게 파고들고, 흔한 단어는 얕게 탐색하여 효율을 극대화합니다.
+
+#### **3. 선제적 지식 평탄화 (Pre-emptive Knowledge Warm-up)**
+본격적인 답변 경로 탐색(Pathfinding) 전에, 질문 속 개념 중 AI가 모르는 것이 있다면 그것부터 먼저 학습하여 지식의 높낮이를 맞추는 예열 기술입니다.
+*   **구현 파일:** `agent.py` (함수: `Knowledge_Warmup_Loop`)
+*   **기술 원리:**
+    1.  `agent.ask()` 호출 시, 추출된 엔티티들을 현재 저장소(Vaults)와 대조하여 **'미지의 개념(Black Hole)'** 리스트를 뽑습니다.
+    2.  이 미지의 개념들에 대해 `baker.py`를 호출하여 **1-Hop 깊이(정의 및 기본 속성)**로 선제 베이킹을 수행합니다.
+    3.  이 과정이 완료되어야만 메인 추론 엔진(`build_graph`)이 가동됩니다. 이는 논리가 중간에 끊기는 현상을 원천 차단합니다.
+
+#### **4. 모순 기반 탐색 심화 (Divergence Deepening)**
+정보가 서로 충돌할 때 이를 에러로 보지 않고, 탐색을 확장해야 할 신호로 받아들이는 기술입니다.
+*   **구현 파일:** `agent.py`, `reasoner.py`
+*   **기술 원리:**
+    1.  **Divergence Score:** 베이킹 중 동일 좌표에 대해 상충하는 $R$값(예: 긍정 vs 부정)이 감지되면 점수를 누적합니다.
+    2.  **Auto-Scaling:** Divergence Score가 임계치(1.0)를 넘으면, 현재 루프가 끝났더라도 강제로 **+2회 추가 루프**를 할당하고, 충돌 지점을 `Focus_Node`로 지정하여 집요하게 파고듭니다.
+    3.  단순히 다수결로 정하는 것이 아니라, "왜 다른가?"를 밝혀낼 때까지 탐색을 멈추지 않게 합니다.
+
+DivergenceScore >= 1.0 일 때 deepening 트리거
+
+#### **5. 가치 기반 실시간 가지치기 (Contextual Pruning)**
+무조건 많이 읽는 것이 아니라, 읽는 도중 질문과 상관없는 정보는 저장하지 않고 즉시 버리는 기술입니다.
+* **구현 파일:** `src/phase1/pruning.py` (본체) / `baker.py` (호출·적용 지점)
+* **기술 원리:**
+    1.  **좌표 태그 매칭 (Coordinate Tag Matching):** 문서를 읽는 도중 추출된 키워드의 **좌표 태그(상위 16bit: 카테고리)**가 유저 질문의 의도 태그(Target Category)와 일치하지 않으면 즉시 폐기합니다.
+    2.  **공동 출현 밀도 (Co-occurrence Density):** **벡터 연산(유사도 $V_q$)을 사용하지 않고**, 해당 문서 내에서 질문의 핵심 엔티티가 물리적으로 얼마나 자주 등장하는지(Density) 계산하여 연결성이 약하면 가지(Branch)를 잘라냅니다.
+    3.  이를 통해 저장소(PNG/Z-Bin)가 쓰레기 데이터(Noise)로 오염되는 것을 원천 차단합니다.
+
+### **[SSOT 역할 분담 정의]**
+혼동을 피하기 위해 단일 진실 공급원(SSOT)의 범위를 다음과 같이 규정한다.
+1.  **관계 데이터(Edge/Relation index)의 SSOT**: theme__z1.zbin (관계 인덱스/엣지 payload의 단일 진실원천).
+2. 메타 데이터 및 주소 관리 (Address System)
+   * **History SSOT (원본):** `slots.log` (모든 주소 변경의 불변 기록).
+   * **Acceleration Cache (가속):** `master_registry.json` (부팅 속도를 위한 스냅샷일 뿐, SSOT 아님).
+   * **Payload SSOT (내용):** `.zbin` (실제 데이터).
+3. stats (DF/TotalDocs) SSOT: stats.log (append-only; 스냅샷/캐시는 SSOT 아님).
+
+
+#### **6. 자가 교정 및 물리적 회귀 (Self-Correction & Backtracking)**
+탐색 경로가 빈약하거나 논리적 비약이 있을 때, 스스로 뒤로 돌아가거나(Rollback) 핀포인트로 재검색하는 기술입니다.
+*   **구현 파일:** `reasoner.py`, `agent.py`
+*   **기술 원리:**
+    1.  **논리 완결성 진단 ($L_{score}$):** 답변 생성 직전, 경로가 `[원인] -> [과정] -> [결과]`의 3단 구성을 갖췄는지 검사합니다.
+    2.  **Gap Targeting:** 점수가 낮다면 `IncompleteLogicError`를 발생시키고, 끊긴 구간(Missing Link)만 핀포인트로 다시 검색하는 쿼리를 생성합니다.
+    3.  **Physical Backtracking:** 탐색을 계속해도 정보 가치($VoI$)가 오르지 않으면, 현재 가지(Branch)를 죽은 경로로 판정하고 포인터를 상위 노드로 되돌립니다.
+
+
+#### **7. 의미론적 동음이의어 구분 (Semantic Disambiguation)**
+"사과"가 과일인지 기업인지 판별하여 정확한 궤도로 진입하는 문맥 파악 기술입니다.
+* **구현 파일:** `extract.py`, `router.py`
+* **기술 원리:**
+    1.  **주변 픽셀 스캔 (Context Scan):** 입력 문장에 '아이폰', '주가' 등의 단어가 함께 등장하면 IT/경제 궤도의 '애플' 좌표를 선택합니다.
+    2.  **태그 밀도 매칭 (Tag Density Matching):** **벡터 연산(내적)을 사용하지 않고**, 질문 내 키워드들의 상위 비트(카테고리 태그) 분포를 분석하여 가장 일치도가 높은 궤도를 타겟으로 확정합니다.
+
+(구현 구조) 실제 판정 로직은 src/phase1/disambiguation.py에 두고,
+extract.py/router.py는 호출·적용 지점으로 둔다.
+
+
+
+#### **8. 탐색 루프 안전장치 (Safety Circuit Breakers)**
+AI가 무한히 같은 곳을 맴돌거나(Loop) 의미 없는 정보를 계속 파고드는 것을 막는 차단기입니다.
+* **구현 파일:** `agent.py`, `reasoner.py`
+* **기술 원리:**
+    1. (상수: N=10) 정보 획득률(IGR) 모니터링: 새로운 자료를 10개 읽었는데 기존 정보와 95% 이상 유사하다면($\Delta IGR < 0.05$), 더 이상 새로운 정보가 없다고 판단하고 하위 탐색을 **강제 종료(Cut-off)**합니다.
+    2.  **순환 감지 (Loop Detection):** 탐색 경로가 $A \to B \to C \to A$처럼 제자리로 돌아오면, 즉시 해당 궤도를 이탈하여 상위 노드로 점프합니다.
+    3.  **Max Repairs:** 자가 교정(Self-Correction)은 무한 반복되지 않도록 쿼리당 최대 2회까지만 허용합니다.

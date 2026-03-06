@@ -1,0 +1,125 @@
+#### **Phase 7: 시스템 커널 및 엔지니어링 완결 (Kernel & Scaling)** [7단계_기술명세서]
+
+####1. 메인 런타임 루프 (The Heartbeat: `kernel.py`)**
+* **기술 원리:** 전원이 켜져 있는 동안 시스템의 상태를 관리하는 무한 루프입니다.
+* `Boot`  `Recovery`  `Listen(Input/Idle)`  `Execute(Core A/B)`  `State Checkpoint` 순환.
+* **리소스 스케줄링:** 유저 질문 발생 시 `Core B(Farmer)`를 0.1초 내로 `Suspend` 시키고 모든 리소스를 `Core A`에 집중시키는 컨텍스트 스위칭 규격을 정의합니다.
+* **이벤트 큐 구조 (Event Queue):** `InputQueue` (유저), `GoalQueue` (자율 목표), `MaintenanceQueue` (유지보수)의 3중 구조로 운영됩니다.
+* **커널 상태도 (State Machine):** [BOOT → RECOVERY → IDLE → RESPOND → MAINT → DEGRADED → READ_ONLY → SHUTDOWN].
+- READ_ONLY 상태는 “노드 레벨(Node-level)” 상태이다.
+- READ_ONLY 전환 시:
+1) slots.log append 및 모든 Write API는 즉시 차단된다.
+2) GoalQueue / MAINT_TASK는 중단된다.
+3) USER_QUERY Read는 허용되되, CommitIndex와 LastAppliedIndex가 일치하는 데이터에 한해 응답한다.
+4) Core B(Farmer)는 자동 Suspend 상태로 유지된다.
+
+* **정상 종료 절차 (Graceful Shutdown):** StopSignal 수신 $\to$ 모든 메모리 데이터 Checkpoint 생성 $\to$ `slots.log`, `recovery.log` 플러시(Flush) $\to$ `Exit(0)`.
+* **비정상 종료 복구 (Panic Recovery):** 부팅 시 `slots.log` 전체 재생(Replay) 및 `recovery.log` 롤백을 최우선으로 수행하여 메모리 정합성을 100% 복구합니다.
+* **주의:** recovery.log rollback은 “미커밋(in-flight) 메모리/버퍼/임시상태”만 되돌린다. slots.log에 커밋된 엔트리의 효과(포인터 히스토리)는 절대 부정/역전하지 않으며, 최종 상태는 항상 slots.log replay 결과를 따른다.
+
+#### **1-1. 인지 상태 저널링 (Cognitive State Machine)**
+* **삽입 위치:** `1. 메인 런타임 루프` 내부.
+* **기술 원리:** 데이터 복구를 넘어, 크래시 직전 시스템의 “추론 모듈(Reasoner/Baker/Judge)의 실행 커서 상태(탐색 노드/검색어/Goal ID/남은 Step)”를 복구한다. (LLM 번역기는 사고·추론을 하지 않으며, 본 로그는 Logic-Map 생성 파이프라인의 커서만 기록한다.)
+* **Thought Log (`thought.log`):** 모든 추론 과정의 스택(현재 탐색 노드, 검색어, Goal ID, 남은 Loop 횟수)을 매 단계마다 원자적으로 기록합니다.
+* **Checkpoint Recovery:** 재기동 시 `kernel.py`는 `thought.log`를 읽어 가장 마지막으로 성공한 '인지 지점'에서 작업을 재개합니다. (예: "트럼프 관세" 탐색 중 크래시 발생 시, 재시작 즉시 해당 검색 단계부터 다시 시작).
+* **상태 정의:** `THINKING`, `BAKING`, `JUDGING`, `IDLE_LEARNING` 등 인지 상태를 명시하여 중단된 지점의 '역할'을 복원합니다.
+
+#### 1-2. 커널 운영 및 자원 통제 (Kernel Governance)
+기술 규격:
+* **Tick Cycle: 커널 메인 루프는 **10ms(100Hz) 고정**으로 상태를 갱신하며, Drift 허용 오차는 **±1ms**로 제한한다.
+* **큐 폭주 정책 (Backpressure): InputQueue 점유율이 90% 초과 시, 저순위 목표(Goal) 수행을 즉시 중단하고 Drop 정책을 적용한다. Drop은 (1) Priority < 5 우선, (2) 동순위 Oldest, 단 USER_QUERY는 최후 Drop 원칙을 따른다.
+* **Watchdog: 특정 모듈이 3개 Tick(30ms) 동안 응답이 없을 경우, 해당 프로세스를 강제 종료(Kill)하고 thought.log를 기반으로 즉시 재기동(Hot-Restart)합니다. 단, SIGUSR1 기반 Suspend 요청이 발행된 Core B에 대해서는 Watchdog Kill 임계치를 0.1초로 확장(Grace Window)하며, Safe-point 실패로 판정될 때만 Kill합니다.
+   - 단, Suspend 요청을 받은 Core B는 30ms 내 Safe-point ACK를 먼저 반환해야 하며(미도달 시 즉시 Kill), ACK 이후 정리/flush는 최대 0.1초까지 허용한다.
+* **Safety Priority:** Governance > User Query > Goal > Maintenance
+
+
+#### 1-3. 커널 실행 모델 및 백프레셔 (Threading & Scheduling)
+* **실행 아키텍처: Core A(Responder)와 Core B(Farmer)는 서로의 간섭을 차단하기 위해 **멀티프로세스(Multi-processing)**로 격리 운영하며, Shared Memory를 통해 Reflex 테이블을 공유합니다.
+* **큐 폭주 및 TTL: 모든 이벤트 큐는 TTL(Time-To-Live) 5초를 가집니다. 5초가 지난 질문은 StaleEventError와 함께 자동 폐기(Drop)되어 시스템의 연쇄 지연을 방지합니다. 단, USER_QUERY가 TTL 만료로 폐기되는 경우 “조용히 Drop”하지 말고, StaleEventError를 사용자에게 명시적으로 반환(예: “지연으로 만료, 다시 요청 필요”)한다.
+* **인터럽트 강제화: Core B 중단 시 SIGUSR1 시그널을 통해 **0.1초 내로 세이프포인트(Safe-point)**에 도달하게 하며, 실패 시 커널이 해당 프로세스를 강제 종료(Kill)하고 재시작합니다.
+
+#### 1-4. 커널 이벤트 객체 스키마 (Event Object Schema)
+* **이벤트 객체 구조 (Struct):**
+    큐에 저장되는 모든 이벤트는 다음 메모리 레이아웃을 따릅니다.
+    `struct Event { Type(1B), ID(16B_UUID), Priority(1B), TTL(4B), Payload_Ptr(8B), Trace_ID(16B) }`
+	- Payload_Ptr은 프로세스 로컬 포인터가 아니라, Shared Memory의 (handle/offset) 또는 IPC로 해석 가능한 불변 참조(ID)이다.
+* **Type Enum 정의:**
+    `0x00=USER_QUERY`, `0x01=GOAL_TASK`, `0x02=MAINT_TASK`, `0x03=RECOVERY`, `0x04=BENCH`
+* **엄격한 스케줄링 (Strict Scheduling):**
+    * **Backpressure:** 큐 용량 90% 도달 시, `Priority < 5`인 이벤트는 큐에 진입하지 못하고 즉시 Drop됩니다. 
+	- 또한 Priority < 5 Drop 후보가 고갈되더라도 Priority ≥ 5로 Drop을 확장하지 않으며, 대신 GOAL_TASK/MAINT_TASK는 Suspend 유	지 + 신규 유입(생성/큐 진입) 거부로 Queue 점유율이 90% 이하로 회복될 때까지 유입을 차단한다
+
+
+####2. 서비스 레벨 장애 대응 (Resilience Layer)**
+* **Disk Full 대응:** 저장 공간 임계치(95%) 도달 시 즉시 `READ_ONLY` 모드 전환 및 저가치 데이터(Web Cache) 강제 퇴거.
+* **System Panic 복구:** `Registry` 불일치 감지 시 `slots.log`를 처음부터 끝까지 재생하여 메모리 상의 주소록을 100% 재구축하는 자동 복구 로직.
+
+
+####3. 성능 벤치마크 규격 (Benchmark Spec)**
+* **SLO 준수:** 데이터 10억 개() 도달 시에도 `Reflex` 응답 0.01초, `Chain Walk` 0.05초 이내 보장을 위한 물리적 한계선 설정.
+* **실측 지표:** `config.py`에 목표 Latency와 RAM 점유율 상한선을 명시하고 이를 초과할 시 `Shard Split`을 강제 실행.
+* **테스트 워크로드 (Workload Definition):**
+    * **Read:** Reflex hit 70%, Graph traversal 25%, Chain walk 5% 비율로 구성.
+    * **Write:** Idle 상태에서 1,000 ops/s 유지, 유저 쿼리 급증(Burst) 시 0으로 동적 감쇠.
+* **합격 기준 (Success Metrics):**
+    * **Reflex Latency:** p99 $\le 10$ms.
+    * **ChainWalk Latency:** p95 $\le 50$ms.
+    * **Boot Replay Time:** 1억 노드 기준 $\le 3$초 이내 완료.
+    * **RAM/IO:** 설정된 임계치(예: 8GB) 내에서의 선형적 확장성 확인.
+
+#### **3-1. 엔드투엔드 지능 지표 (Intelligence QA Spec)**
+* **삽입 위치:** `3. 성능 벤치마크 규격` 내부.
+* **기술 원리:** 물리적 속도뿐만 아니라, 도출된 답변의 '지능적 품질'을 정량화하여 검증합니다.
+* **논리 완결성 ():** 답변 내 노드 간 연결 고리 중 끊긴 부분()이 0개인지를 전수 조사합니다.
+* **환각율 (Hallucination Rate):** 출력된 문장이 실제 Z-Shard의 과 100% 일치하는지 비트 단위로 대조합니다. (Z-Shard에 없는 사실이 답변에 포함되면 불합격).
+* **Goal 성공률 ():** 자율 목표 생성기가 세운 목표 중 실제 지식 습득(Baking) 및 정합성 검증까지 완결된 비율을 측정합니다.
+* **지연 시간(E2E Latency):** 질문 입력부터 최종 문장 출력까지의 전 과정을 0.5초(복합 질문 기준) 이내로 통제합니다.
+
+#### 3-2. 운영 부하 테스트 시나리오 (Stress Test Suite)
+측정 규격:
+* **Contention Test: 동일 Slot_ID에 대해 100개 이상의 동시 CAS 요청을 발생시켜 Lock Wait Time의 임계치를 측정합니다. (목표: p99 < 5ms).
+* **Tail Latency 관리: 단순 평균이 아닌 p99.9 히스토그램을 상시 모니터링하여, 0.1%의 요청이 전체 시스템을 멈추게 하는 현상을 방지합니다.
+* **메모리 압력 테스트: RAM 점유율이 95%에 도달했을 때 Hub Cache가 성능 저하 없이 Disk로 스왑(Eviction)되는 속도를 실측합니다.
+
+#### 3-3. 재현 가능한 벤치마크 환경 (Reproducible Harness)
+* **환경 고정: 모든 벤치마크는 NVMe SSD(최소 2,000MB/s) 및 fsync=ON 설정에서 수행하며, CPU Affinity 설정을 통해 커널 프로세스의 코어 점유를 고정합니다.
+* **회귀 통제: 신규 커밋의 벤치마크 결과가 Baseline 대비 p99 Latency가 **15% 이상 증가하면 Fail**, **20% 이상 증가하면 자동 빌드 차단**으로 간주한다.
+* **리포트 규격: 측정 결과는 JSON 히스토그램 포맷으로 저장하며, 각 실행(Run)별로 Run_ID와 당시의 Entropy_State를 기록하여 결과의 재현성을 보장합니다.
+
+#### 3-4. 성능 회귀 차단 기준 (Regression Gate)
+* **회귀 판정:** 신규 커밋의 벤치마크 결과가 기존 Baseline 대비 `p99 Latency`가 15% 이상 증가하면 배포 파이프라인을 자동 차단합니다.
+* **환경 통제:** 모든 측정은 `Drop Caches` 명령 후 `Warm-up` 없이 수행된 첫 번째 실행(Cold Run)과, 100회 실행 후(Hot Run)를 분리하여 기록합니다.
+
+
+#### 4. 분산 노드 확장 (Cluster Sharding)**
+* **Remote Shard:** 로컬에 없는 데이터 요청 시 네트워크를 통해 다른 노드의 `Z-bin`을 조회하는 `Cluster_Map` 프로토콜.
+* **영토 분할:** 뉴스, 역사, 유저 정보 등 테마별로 머신(Node)을 분리하여 운영할 수 있는 수평적 확장(Scale-out) 설계.
+* **slots.log는 리더 노드에서만 append 가능. 팔로워는 replicate-only.
+* **Cluster_Map은 리더를 가리키며, 쓰기는 반드시 리더로 라우팅.
+* **분산 일관성 모델 (Strong Consistency):**
+    * `slots.log`는 오직 **리더(Leader) 노드**에서만 추가(Append) 가능하며, 팔로워 노드는 복제(Replication)만 수행합니다.
+    * `Cluster_Map`은 항상 현재 리더를 가리키며, 모든 쓰기(Write) 요청은 리더 노드로 강제 라우팅됩니다.
+    * 네트워크 장애 시 리더 선출이 완료될 때까지 쓰기 작업은 일시 중단되며, 읽기 작업은 최신 동기화된 Shard에서만 허용됩니다.
+
+#### 4-1. 분산 합의 및 멤버십 (Raft-Lite Consensus): 
+기술 규격:
+* **리더 선출 (Consensus): 과반수(Quorum) 이상의 노드가 동의할 때만 리더가 선출되며, 리더만이 slots.log에 새로운 레코드를 쓸 수 있습니다.
+* **로그 복제 (Ack Rules): 리더가 쓴 로그는 최소 **전체 노드의 $N/2 + 1$**개 노드에 복제 확인(Ack)이 완료되어야 '확정(Committed)'된 것으로 간주합니다.
+* **Split-Brain 방지 (Fencing): 네트워크 파티션 발생 시, 과반수 미달 그룹의 리더는 즉시 권한을 박탈당하며(Step Down), 모든 노드는 최신 Epoch 번호를 대조하여 구버전 리더의 쓰기를 차단합니다.
+* **동적 멤버십 변경 (Joint Consensus):
+     * 1) 신규 노드 합류 시 Pre-vote 단계를 거쳐 데이터 동기화 상태를 먼저 검증합니다.
+     * 2) 리더는 Old_Config + New_Config가 혼합된 Joint Configuration 상태를 slots.log에 커밋하여 과도기적 일관성을 유지하며 Epoch를 갱신합니다.
+* **네트워크 파티션 장애 모델 (Partition Runbook):
+     * Minority Group (과반수 미달): 즉시 READ_ONLY로 전환하며, 유저에게는 Stale_Data_Warning과 함께 마지막으로 확인된 체크포인트 데이터만 제공합니다.
+     *Majority Group (과반수 확보): 신규 리더를 선출하고 작업을 지속하되, 파티션 복구 시 Epoch가 낮은 그룹의 모든 쓰기 기록은 폐기(Overwritten)합니다.
+
+#### 4-2. 분산 데이터 동기화 및 캐치업 (Catch-up & Routing)
+* **노드 합류 (Catch-up): 새로 합류하거나 뒤처진 팔로워 노드는 리더로부터 master_registry.json 스냅샷을 먼저 전송받은 뒤, 차이점이 있는 slots.log 세그먼트만 전송받아 순차 재생(Replay)합니다.
+* **클라이언트 리다이렉션: 클라이언트가 구버전 Cluster_Map을 가지고 잘못된 노드(팔로워)에 쓰기 요청을 보낼 경우, 해당 노드는 301 Moved Permanently 스타일의 응답으로 현재 리더의 주소와 신규 Epoch를 반환합니다.
+* **읽기 일관성 보장: 모든 읽기 요청은 해당 노드의 **LastAppliedIndex**가 리더의 CommitIndex와 일치할 때만 최신 데이터로 인정하며, 그렇지 않을 경우 리더에게 직접 조회를 위임합니다.
+
+#### 4-3. 분산 데이터 물리 스키마 (Distributed Physical Schema)
+* **Raft 로그 엔트리 (Log Entry):**
+    `[Term(8B)][Index(8B)][Op_Code(1B)][Slot_ID(4B)][New_Head(8B)][Checksum(4B)]`
+* **Fencing Token:**
+    리더가 변경될 때마다 증가하는 `Epoch_ID(8B)`를 토큰으로 사용하며, 저장소 계층은 `Token < Current_Epoch`인 쓰기 요청을 커널 레벨에서 기각(Reject)합니다.

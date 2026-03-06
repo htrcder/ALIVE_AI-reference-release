@@ -1,0 +1,75 @@
+### **Phase 3: 초감각 인터페이스 및 자율 진화 (3단계_기술 명세서)**
+
+이 단계의 핵심 목표는 **"유저의 입력을 받으면 0.01초 만에 답하고(Reflex), 유저가 없을 때는 스스로 공부하며(Farmer), LLM이 거짓말을 못 하도록 입을 통제(Translator)하는 시스템"**을 `reflex.py`, `agent_parts/core.py`, `packets.py`에 구현하는 것입니다.
+
+#### **1. 초고속 반사신경 아키텍처 (Zero-Latency Reflex Core)**
+복잡한 그래프 탐색(Reasoning) 과정을 생략하고, 이미 아는 내용이나 단순 반복 질문을 **목표 서비스 수준(SLO) 0.01초 이내**에 처리하는 룩업 테이블 기술입니다. (메모리 해시 매칭을 통해 수학적 $O(1)$ 보장).
+*   **구현 파일:** `reflex.py`, `reflex.png` (전용 샤드)
+*   **기술 원리:**
+    1.  **In-Memory Shard:** 서비스 경로에서는 디스크 I/O를 하지 않도록, 부팅 시 reflex.png 인덱스를 전량 RAM(Dictionary)으로 로드한다. Promotion 시에는 RAM 인덱스를 갱신한 뒤 reflex.png 파일에도 Safe-Write로 동기화하여 재부팅 후에도 유지한다.
+    2.  **해시 매칭 (SHA-256 Lookup):** 유저의 질문 텍스트가 들어오면 즉시 해시값을 계산하여 메모리에 저장된 키와 비교합니다.
+       * 조건: (정확도 ≥ 99%) AND (A ≥ 0xE0) AND (Layer 0 또는 1 출처) AND (Evidence Citation 존재).
+        *   액션: 조건 충족 시 그래프 탐색을 **전면 우회(Bypass)**하고 저장된 답변을 즉시 리턴합니다.
+	[안전장치]: Reflex 승격은 $A \ge 0xE0$ (검증됨) AND (Layer 0 또는 Layer 1 출처) AND (Evidence Citation 존재) 조건을 모두 만족할 때만 허용합니다. 유저 피드백은 승격 트리거가 아니라 후순위 보조 신호로만 사용합니다.
+    3.  **단기 기억 슬롯 (Short-term Context Ring):** 대명사 처리를 위해 reflex.png 상단 $0 \sim 100$ 라인을 Ring Buffer 인덱스 영역으로 사용한다. 이 영역에는 최근 10턴 문맥 레코드의 포인터(head_slot_id 또는 slot_id)만 저장한다. 실제 문맥 레코드([turn_id, subject, object, timestamp])는 Z-Shard(.zbin) payload에 저장한다(=PNG는 인덱스만).
+    4.  **실시간 승격 (Real-time Promotion Loop):**
+       * **개념:** "나중에 또 유저가 안녕이라고 하면... 바로 대답하는 방식."
+       * **작동 원리:** Core A가 생성한 답변이 (A ≥ 0xE0) AND (Layer 0 또는 1) AND (Evidence Citation 존재) 3요소를 모두 만족하면 승격 대상이 된다. 유저 긍정 피드백은 보조 신호이며 단독 승격 트리거가 될 수 없다(단독 트리거 시도는 FAIL).
+       * **액션:** 해당 질의응답의 (hash → answer_slot_id) 포인터를 즉시 reflex.png(상주 인덱스)에 등재합니다.
+       * **효과:** 한 번 깊게 생각해서 답한 문제는, 다음 턴부터 뇌를 거치지 않고 0.01초 만에 반응하게 됩니다. (SLO: 평균 응답 ≤ 0.01초, P99 ≤ 0.02초)
+
+#### **2. 자율 학습 엔진 (Core B: The Farmer)**
+유저가 명령하지 않아도, 시스템 유휴 시간(Idle Time)에 스스로 지식의 빈틈을 찾아내어 학습하는 백그라운드 농사꾼입니다.
+*   **구현 파일:** `agent_parts/core.py`, `baker.py`
+*   **기술 원리:**
+    1.  **Gap Discovery:** (인덱스 접근은 PNG를 사용하되) Z-Shard Payload를 로드하여 Edge 밀도/논리 점수(R/G/A 기반)가 낮은 테마를 찾아 Curiosity 큐에 등록한다.
+    2.  **Idle-time Baking:** CPU 점유율이 낮을 때, 백그라운드에서 해당 큐의 키워드로 웹을 탐색하고 베이킹하여 지식을 채워 넣습니다.
+    3.  **작업 우선순위 인터럽트 (Task Interrupt Protocol):** 농사 짓는 도중 유저의 질문(Key Input)이 감지되면, `The Farmer`는 즉시 작업을 **일시 정지(Safe Pause)**하고 모든 리소스를 답변 생성(Core A)에 양보합니다. 답변이 끝나면 다시 농사를 재개합니다.
+
+#### **3. 통제된 번역가 (The Translator & Strict JSON)**
+LLM(GPT)이 스스로 말을 지어내지 못하게 하고, 오직 AI가 Z-Shard(.zbin) Payload 및 Reasoner가 생성한 Strict JSON Logic_Map 기반 근거만 문장으로 조립하게 만드는 **물리적 차단 기술**입니다.
+*   **구현 파일:** `agent.py` (답변 생성부)
+*   **기술 원리:**
+    1.  **Rich Payload to Logic_Map:** 탐색된 경로의 $R$값(인과), $A$값(신뢰도), $G$값(강도)을 구조화된 **JSON 포맷**으로 변환합니다. LLM에게는 자연어 텍스트가 아닌 이 JSON 데이터만 입력됩니다.
+    2.  **페르소나 주입 (Strict Persona):** 시스템 프롬프트에 *"너는 사고하지 않는다. 오직 입력된 JSON의 연결 관계만 문장으로 서술하라"*는 강력한 제약을 겁니다.
+    3.  **정보 독점 공급:** 질문이 "부작용"을 물었다면, AI는 긍정적인 정보가 담긴 경로는 아예 LLM에게 주지 않습니다. LLM은 입력받은 게 부정적 정보뿐이라 거짓말(긍정적 서술)을 할 수가 없습니다.
+* **Core A (Reasoner):** 논리 교차점 탐색 및 통찰 도출의 유일한 주체. 
+* **Translator (LLM):** 확정된 JSON 데이터를 문장으로 조립하는 '번역 도구'로 제한.
+
+#### **4. 자율적 논리 프로토콜 확장 (Self-Evolving Schema)**
+개발자가 $0x01$은 '원인'이라고 정해준 색상 코드 외에, AI가 학습 도중 새로운 관계를 발견하면 스스로 색상 코드를 생성하고 정의하는 진화 기술입니다.
+*   **구현 파일:** `packets.py`, `Protocol_Registry` (가상 타일)
+*   **기술 원리:**
+    1.  **영역 분리:** R Channel에서만 0x00 ~ 0x7F는 인간이 정한 고정 영역(헌법), 0x80 ~ 0xFF는 AI 자율 확장 영역으로 비트 범위를 나눕니다. (A-Channel은 Truth Spectrum 프로토콜을 따른다)
+    2.  **동적 레지스트리 (Dynamic Registry):** AI가 "A는 B의 경쟁자다"라는 복잡한 관계를 발견했는데 기존 코드에 없다면, 비어 있는 $0x8A$ 코드를 할당하고 "0x8A = Rivalry"라는 정의를 `Protocol_Registry`에 기록합니다.
+    3.  **진화적 베이킹:** 이후 탐색부터는 $0x8A$ 색상을 인식하고 사용하여, 인간의 개입 없이도 논리 체계가 점점 정교해집니다.
+
+#### **5. 신뢰도 스펙트럼 (The Truth Spectrum: A-Channel Definition)**
+단순한 수치인 신뢰도($A$)를 4단계의 명시적 상태(State)로 구분하여, 정보의 성격을 규정하고 답변의 어조(Tone)를 제어하는 프로토콜입니다.
+* **구현 파일:** `packets.py`, `agent.py`
+* **스펙트럼 구간 정의 (8-bit A-Channel):**
+    1.  **Rumor (0x01 ~ 0x7F):** "카더라" 통신, 웹 커뮤니티 출처. $\to$ 답변 시 반드시 *"확인되지 않았으나,"* 접두어 강제. ($\lambda$ 감쇠 속도: 빠름).
+    2.  **Unconfirmed (0x80 ~ 0xBF):** 뉴스 1곳 보도, 교차 검증 전. $\to$ *"보도에 따르면"* 인용구 사용.
+    3.  **Fact (0xC0 ~ 0xFE):** 논문, 공식 발표, 3곳 이상 교차 검증됨. $\to$ 단정적 어조 사용. ($\lambda$ 감쇠 속도: 느림).
+    4.  **Absolute Truth (0xFF):** 역사적 사실, 불변의 진리(수학/물리). $\to$ 영구 불변 (감쇠 없음).
+* **승격 및 강등 (Promotion & Demotion):**
+    * `Core B(Farmer)`가 교차 검증에 성공할 때마다 등급을 한 단계씩 승격시킵니다. (Rumor $\to$ Unconfirmed $\to$ Fact).
+    * 반대로 반박 증거가 발견되면 즉시 Rumor로 강등하거나 폐기합니다.
+
+
+#### **[부록: RGBA 논리 레지스터 불변 규격 (Protocol v3.0 Final)]**
+(주의: 이 RGBA 값은 PNG 픽셀의 색상이 아니며, **Z-Shard의 Payload 내부에 저장되는 논리적 속성값**입니다.)
+이 테이블은 시스템 내 **유일한 진실(SSOT)**이며, 다른 문서의 내용과 충돌 시 이 규격이 우선합니다.
+* **구현 파일:** `packets.py` (Enum 클래스로 하드코딩)
+* **규격 정의:**
+    * **R (Relation - 8bit):**
+        * `0x01`: CAUSE (직접 원인)
+        * `0x22`: NEGATIVE_EFFECT (부작용/역효과)
+        * `0x60`: IS_A (정의)
+        * `0x80 ~ 0xFF`: AI_AUTO_ALLOCATED (AI 자율 확장 영역)
+    * **A (Trust & State - 8bit):**
+	* `0xE0`: VERIFIED (검증됨/Reflex 승격 대상)
+        * `0xC0`: FACT_MIN (확정된 사실 최소값 - Layer 0/1)
+        * `0x80`: UNCONFIRMED_MIN (교차검증 전 최소값)
+        * `0x00`: NULL/INACTIVE (추론/판결 입력에서 제외; 삭제 여부는 별도 삭제 플래그/정책으로 구분)`
+	* `0xFF`: ABSOLUTE_TRUTH (불변 진리 - 감쇠 없음)

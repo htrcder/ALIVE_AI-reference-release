@@ -1,0 +1,259 @@
+## 6단계_기술명세서_구현_세부정보.txt
+
+Phase 6: 자가 발전 및 유지관리
+목표: 시스템이 외부 개입 없이 논리 밀도를 확장·재정렬·복구·보호한다.
+
+============================================================
+0. 전역 불변 규칙 (Self-Evolution Constitution)
+=========================================
+
+0-1. Coordinate Immutability
+
+* 모든 논리 좌표 (x, y)는 생성 후 변경 금지.
+* 재샤딩/복구 시에도 좌표는 동일해야 한다.
+
+0-2. Resource Hard Cap
+
+* CPU ≤ 20%
+* IO ≤ 10%
+* 단일 Goal 실행 ≤ 3600초
+
+초과 시 즉시 Abort(Kill) 처리하며, Suspend로 유예하지 않는다.
+※ Suspend는 “자원 경합으로 인한 선점(Preempt)”에만 사용하며, Hard Cap/Time Budget/IGR Abort 조건에서는 절대 Suspend하지 않는다.
+
+
+0-3. Constitution Check
+
+* 모든 자율 행동은 제1~3헌법 통과 후 실행.
+* 위반 시 Rollback.
+위반 Goal은 Rollback 후 Blacklist Registry에 등록한다.
+Blacklist에 등록된 Goal 유형은 자동 재생성 금지.
+
+
+0-4. Raw Source Isolation: 웹/클라우드 원문은 Quarantine→Baker 경로로만 유입되며, Responder/LLM에는 Logic_Map(JSON)만 전달된다.
+
+
+[원문 구현 파일 매핑 규칙]
+본 문서의 모듈 분리(core/*, storage/*, security/* 등)는
+원문 6단계 기술명세서에 명시된 agent_parts/core.py, baker.py,
+vaults.py, pngkv.py, store.py, packets.py, agent.py와 기능적으로 동등하다.
+
+
+============================================================
+
+1. Genesis Bootstrapping (Startup Routine)
+   ============================================================
+
+구현 파일:
+
+* agent/startup.py
+
+1-1. Zero-State Detection
+if PNG_Count == 0:
+enter Genesis Mode
+
+1-2. Seed Injection
+Genesis_Seeds = [
+"세계사 연표",
+"기초 과학 공리",
+"최신 경제 뉴스"
+]
+
+→ Pending_Queue 강제 삽입
+
+1-3. 초기 베이킹 트리거
+
+* Core B 즉시 활성화
+* 최소 1개 시드 베이킹 시작
+
+Gate:
+
+* 빈 저장소에서 1개 이상 자동 학습 시작
+
+============================================================
+2. Core B (Farmer) 자율 학습 엔진
+===========================
+
+구현 파일:
+
+* core/farmer.py
+
+2-1. Gap Discovery
+
+* Edge Density < Threshold
+* L_score 낮음
+  → Curiosity Queue 등록
+
+2-2. Idle-Time Scheduler
+Idle = CPU_usage < 10%
+Idle 상태에서만 웹 탐색
+
+2-3. Dual-Core 인터럽트
+
+* User Input 발생 시 Safe Pause는 Phase 7 Watchdog/Suspend 규격 준수(30ms 내 Safe-point ACK, ACK 이후 정리/flush 최대 0.1초)
+
+2-4. Source-Aware Trust
+Fact Source → A=0xC0
+Opinion Source → A=0x80 + R=0x90
+
+============================================================
+3. Curiosity Engine
+===================
+
+구현 파일:
+
+* core/curiosity.py
+
+3-1. Curiosity Score
+Score = (1 - Density) + R_conflict_factor
+
+3-2. Priority Queue 정렬
+높은 Score 우선
+
+3-3. Self-Orbit 생성
+신규 테마 자동 궤도 생성
+
+============================================================
+4. Autonomous Defrag & Re-Sharding
+==================================
+
+구현 파일:
+
+* storage/defrag.py
+
+4-1. Density Trigger
+if PNG_Density ≥ 85% OR FileSize > 10MB:
+Mitosis 실행
+
+4-2. Mitosis
+theme.png → theme__s1.png, theme__s2.png
+X좌표 기준 분할
+
+4-3. LRU-Decay Eviction
+
+Evict if:
+A 낮음 AND 조회 빈도 낮음
+
+- Evicted 데이터는 RGBA 프로토콜상 0x00(Null)로 덮어쓴다.
+- 논리 좌표는 유지하되, 의미 정보는 제거한다.
+※ Eviction으로 0x00(Null) 처리된 픽셀은 “삭제(Tombstone)”가 아니다. 좌표는 영구 예약(reserved)되며, Defrag/Compaction에서 물리 제거·좌표 재사용을 금지한다.
+
+4-4. Semantic Re-grouping
+Top Tag Density 기준 폴더 재배치
+Routing Table 자동 갱신
+
+Gate:
+
+* 좌표 변경 0건
+* 탐색 속도 저하 0%
+
+============================================================
+5. Goal Validation & Safety
+===========================
+
+5-1. Density Improvement
+Edge Density ≥ +20%
+
+5-2. ΔL_c ≥ 5%
+미달 시 자가 튜닝
+
+5-3. Anti-Reward Hacking
+논리 점수 인위적 부풀림 탐지
+
+5-4. Resource Conflict
+* Recency_Bonus 낮은 Goal Suspend
+* Recency_Bonus는 최근 72시간 내 해당 Goal(또는 관련 Shard)이 재등장한 횟수를 0~10 정수로 클램프한 값이다.
+
+5-5. IGR Abort 조건
+IGR (Information Gain Ratio) < 0.05일 경우 Goal 즉시 Abort.
+
+5-6. Time Budget Abort
+
+단일 Goal 실행 시간이 Budget_Limit을 초과할 경우
+즉시 Abort(폐기) 처리한다.
+Suspend가 아닌 완전 종료로 간주한다.
+
+
+============================================================
+6. Entropy Physics & Orbital Restoration
+========================================
+
+6-1. λ Decay
+Score_new = Score_old * e^{-λΔt}
+
+λ 값:
+* 정치/경제: 0.5
+* 역사/과학: 0.001
+
+
+6-2. Orbital Restoration
+y = ax + b 역산
+
+6-3. Heuristic Repair
+Restore(P) = Σ(Neighbors * G) / Count
+
+============================================================
+7. Future Trigger & Time-Lock
+=============================
+
+7-1. FLAG_PENDING 저장
+A Channel에 Pending 상태를 기록하되,
+A 채널 전체 값을 0x00으로 덮어쓰지 않는다.
+
+FLAG 비트 규격 (A 채널 하위 2비트 사용):
+- PENDING = 00 (LSB 2bit)
+- ACTIVE  = 11 (LSB 2bit)
+
+A 채널 상위 6비트는 기존 Trust 값(A_base)을 유지한다.
+
+저장 규칙:
+A = (A_base & 0xFC) | FLAG
+단, A_base가 0x01~0x03인 경우 Tombstone(0x00) 충돌을 방지하기 위해 A_base를 0x04로 클램프한 뒤 적용한다.
+
+Time-Lock 저장 시 FLAG=00으로 기록하고,
+Auto-Wake 조건 충족 시 FLAG=11로 플립한다.
+
+
+7-2. Auto-Wake Trigger
+매일 부팅 시 OR agent.ask() 실행 시 스캔
+if t_now ≥ t_future:
+A Channel Active 전환
+
+============================================================
+8. Cloud Quarantine & Security
+==============================
+
+구현 파일:
+
+* security/quarantine.py
+
+8-1. Quarantine Vault 저장
+
+8-2. HMAC-SHA256 검증
+Timestamp 오차 ≤ 5초
+
+8-3 RGBA 프로토콜 검사
+위반 시 폐기
+
+8-4. Atomic Merge
+검증 통과 시 Main으로 이동
+
+Gate:
+
+* HMAC 실패 데이터 저장 0건
+* Quarantine 우회 저장 0건
+
+============================================================
+Phase 6 최종 Gate
+===============
+
+1. Genesis Mode 정상 동작
+2. Idle 학습 중 Safe Pause는 Phase 7 Watchdog/Suspend 규격 준수(30ms 내 Safe-point ACK, ACK 이후 정리/flush 최대 0.1초)
+3. 좌표 변경 0건
+4. λ 감쇠 정확 적용
+5. 복구 후 궤도 이탈 0건
+6. Goal Whitelist 외 생성 0건
+7. FLAG_PENDING 자동 각성 정상
+8. HMAC 미검증 통과 0건
+9. Resource Hard Cap 초과 0건
+

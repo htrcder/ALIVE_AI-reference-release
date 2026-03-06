@@ -1,0 +1,223 @@
+## 4단계_기술명세서_구현_세부일정.txt
+
+Phase 4: 논리 합성 및 추론
+총 기간: 6주
+
+목표:
+구현 순서: Cost Engine → Intersection → Layer Resolver(Non-Inversion Guard 포함) → QC(Abort&Repair) → Variance Sizing → Week6 통합 Gate.
+
+1. 의도 기반 동적 경로 비용 계산 엔진 완성
+2. 교점 추론(Intersection Inference) 수학적 구현
+3. Layer 충돌 판결 공식 고정
+4. 논리 완결성 QC 자동 검사
+5. 분산 기반 답변 길이 자동 제어
+
+---
+
+## Week 1 — Dynamic Pathfinding Cost Engine
+
+1-1. Intent Vector 추출기 구현
+
+* 질문 분석 → R 의도 추출
+* Negative 질문 시 R=0x22 가중
+* 다중 의도 시 가중치 벡터화
+
+1-2. W_match 계산 모듈
+
+* R값 일치 시 가중치 5.0 기본값
+* 불일치 시 1.0
+* config에서 조정 가능
+
+1-3. Cost Function 구현
+공식 고정:
+
+Cost = 1 / ((G_strength × W_match) + (A_trust × W_bias))
+
+* G_strength: 8bit G 정규화
+* A_trust: 8bit A 정규화
+* W_bias 기본값 1.0
+
+1-4. 의도 기반 경로 차별화 테스트
+* A<0x80(Rumor) 경로가 후보에 섞이면: Layer 판결 단계에서 자동 감쇠/제외되어 최종 답변 근거로 채택되지 않음을 검증
+
+* “부작용” 질문 시 R=0x22 경로 선택
+* 의도와 불일치하는 R 경로 자동 배제 검증 (예: ‘부작용’ 질문에서 R=0x22 경로가 선택되고, R=0x60(IS_A) 등 비일치 R 경로는 불리해짐을 검증)
+
+Gate:
+
+* 동일 그래프에서 의도 바뀌면 경로 바뀜
+* Cost 계산 deterministic 보장
+
+---
+
+## Week 2 — Intersection Inference Engine
+구현 파일 경로는 세부정보 기준(reasoner/…)을 따른다.
+
+2-1. 궤도 연립방정식 모듈 (reasoner/formula.py)
+
+* f(x) = Theme A 궤도
+* g(x) = Theme B 궤도
+* 교점 Cross_Point 계산
+
+2-2. Virtual Edge 탐색
+
+* 교점 도달 시 기존 엣지 존재 여부 검사
+* 명시 엣지 없으면 논리 조건 평가
+
+2-3. 잠재적 연결 생성 규칙
+허용: 기존 Node 간 Edge 생성
+금지: 신규 Node 생성
+
+2-4. Logical Energy Conservation 고정
+
+* Node 생성 함수 비활성화
+* Intersection 단계에서 Entity 생성 시 FAIL
+
+Gate:
+
+* 신규 Entity 생성 0건
+* 교점 기반 Edge 생성 성공
+
+---
+
+## Week 3 — Layer Collision & Time Priority
+
+3-1. Layer Weight 정의
+Layer 0 = 2
+Layer 1 = 1
+Layer 2 이상 = 0
+
+3-2. 승리 공식 구현
+
+Score = (Layer_Weight × 10) + A_confidence + 1/(t_now - t_bake + 1)
+* A_confidence = A / 255.0 (0.0~1.0 정규화 필수; Raw byte 사용 금지)
+단, A_confidence < 0x80(Rumor) 후보는 Layer 0/1 충돌 판결의 최종 후보군에서 제외한다.
+
+3-2-a. Non-Inversion Guard: 비교 후보 중 하나라도 A가 Fact(≥0xC0)이고 상대가 <0xC0이면, 시간 항 계산과 무관하게 Fact가 항상 우선한다. (위반 시 FAIL)
+
+3-3. Time-Breaker 구현
+
+* Layer 동일
+* A 동일
+  → 최신 t_bake 우선
+
+3-4. Lane/Layer 분리 검증
+
+* Lane 값이 Score 계산에 영향 주지 않음
+* 오직 Layer + A + Time만 사용
+
+Gate:
+
+* 과거 데이터가 최신 데이터 덮어쓰는 사례 0건
+* Lane 변경해도 판결 동일
+
+---
+
+## Week 4 — Logic Integrity Check (QC Engine)
+
+4-1. Connectivity Test
+
+* Start_Node → End_Node 경로 G 합계 계산
+* G_threshold 미만이면 FAIL
+
+4-2. 구조 완결성 검사 (L_score)
+경로 패턴 검사:
+[원인] → [과정] → [결과]
+
+정의만 있고 결과 없으면 불완전 판정
+
+4-3. Abort & Repair 프로토콜
+
+* QC 실패 시 답변 생성 중단
+* Missing_Link 좌표 추출
+* Pinpoint 재검색 요청
+* Abort 후 재검색 실패(또는 재시도 한도 초과) 시 최종 반환은 UNKNOWN, 추측 답변 금지
+
+4-4. QC Logging
+
+* QC 실패 원인 로그 저장
+* 반복 실패 시 Farmer 큐 등록
+
+Gate:
+
+* 끊긴 논리로 답변 출력 0건
+* QC 실패 시 무조건 Abort
+
+---
+
+## Week 5 — Variance-Based Answer Sizing
+
+5-1. R값 분산 계산
+
+* 탐색된 엣지 R 분산 통계 계산
+* Var(R) 산출
+
+5-2. 분산 기준 임계값 정의
+
+* Var_high ≥ threshold_high
+* Var_low ≤ threshold_low
+
+5-3. 출력 모드 전환
+
+Var_high → 리포트 모드
+
+* 서론-본론-결론 구조
+
+Var_low → 요약 모드
+
+* 단답형
+
+5-4. 강제 길이 프롬프트 무시 규칙
+
+* “길게 말해” 요청 있어도
+* 분산 낮으면 단답 유지
+
+Gate:
+
+* 분산 낮은데 장문 출력 0건
+* 분산 높은데 단답 출력 0건
+* Deterministic Test: 동일 질문 100회 → 동일 경로
+* Hallucination Zero: 없는 Node 요청 시 “UNKNOWN”
+* Energy Conservation: Intersection에서 Node 생성 0건(생성 시 FAIL)
+
+---
+
+## Week 6 — 통합 검증 및 불변 규칙 고정
+
+6-1. Logical Energy Conservation 재검증
+
+* Intersection에서 Node 생성 금지 테스트
+
+6-2. Lane vs Layer 불변 규칙 고정
+
+* Lane 변경 시 판결 불변
+
+6-3. Deterministic Reasoning 검증
+
+* 동일 질문 100회 실행 → 동일 경로
+* 테스트/게이트에서는 t_now를 고정(freeze)하거나, 동일 실행에서 단일 t_now 스냅샷을 전 단계에 주입한다. (미고정 시 FAIL)
+
+6-4. Hallucination Zero 테스트
+
+* 없는 Node 요청 시 “UNKNOWN” 반환
+
+6-5. 전체 통합 부하 테스트
+
+* 10만 노드 그래프에서 추론 성능 측정
+
+---
+
+## Phase 4 최종 Gate 조건
+
+1. 의도 기반 Cost 계산 정상 작동
+2. 신규 Entity 생성 0건
+3. Layer 충돌 공식 100% 적용
+4. QC 실패 시 Abort 보장
+5. 분산 기반 길이 제어 정확
+6. Lane은 판결에 영향 없음
+7. 동일 입력 → 동일 추론 경로
+8. 원문 구현 파일 지정(reasoner.py, agent.py)과
+   본 세부 설계 모듈 분리가 기능적으로 완전 동등함을 보장한다.
+9. 위 1~8의 충족 증거는 junit.xml / pytest-report.json / coverage.xml / manifest.json(각 SHA-256 포함) 제출이 필수이며, 누락 시 통과 주장은 무효다.
+
+

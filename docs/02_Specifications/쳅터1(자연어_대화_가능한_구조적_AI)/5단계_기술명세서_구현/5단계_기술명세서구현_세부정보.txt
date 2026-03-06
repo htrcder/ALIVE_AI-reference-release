@@ -1,0 +1,267 @@
+## 5단계_기술명세서_구현_세부정보.txt
+
+Phase 5: 언어 출력 (LLM as Translator)
+목표: LLM을 사고 주체가 아닌 “문장 조립기(Translator)”로 제한하고,
+Logic_Map 기반 출력만 허용한다.
+
+============================================================
+0. 전역 불변 규칙 (Phase 5 Output Constitution)
+=========================================
+
+0-1. LLM 비사고 원칙
+
+LLM은:
+
+* 논리를 생성하지 않는다.
+* JSON에 없는 정보를 추가하지 않는다.
+* 추론을 수행하지 않는다.
+* 외부 세계 지식을 참조하지 않는다.
+
+위반 시 즉시 Abort → UNKNOWN 반환.
+
+0-2. 정보 독점 공급 원칙
+
+LLM에 전달되는 데이터는
+Logic_Map JSON 단일 객체뿐이다.
+
+다음 정보는 절대 전달하지 않는다:
+
+* 사용자 질문 원문
+* 검색 결과 원문
+* 내부 시스템 상태
+
+0-3. 결정론적 출력 원칙
+
+동일 Logic_Map 입력 → 동일 문장 구조 출력.
+온도(temperature)=0 고정.
+
+[원문 구현 파일 매핑 규칙]
+- repo 루트에 agent.py를 Thin Wrapper로 반드시 둔다. 내부에서 agent/* 모듈을 호출하여 ‘원문 파일 지정(agent.py)’을 만족시키되, 로직은 모듈에만 존재한다.
+- 본 문서의 agent/* 모듈 분리 구조는 원문 5단계 기술명세서에서 명시한 agent.py 및 baker.py 구현과 기능적으로 동등하다.
+- 원문 파일 지정과 책임 범위를 유지한다.
+
+
+
+
+============================================================
+
+1. Logic_Map Strict JSON 규격
+   ============================================================
+
+구현 파일:
+
+* agent/translator.py
+* agent/schema_validator.py
+
+1-1. 최상위 구조
+
+* Node 필수 필드
+- 각 node는 id, label, type 필드를 반드시 포함한다.
+- 필드 누락 시 JSON 검증 FAIL.
+
+{
+"meta": {
+"timestamp": int,
+"shard_origin": str,
+"search_depth": int
+},
+"nodes": [],
+"edges": []
+}
+
+1-2. Edge 필수 필드
+
+각 edge는 다음 필드를 반드시 포함:
+
+* relation_code (hex string)
+* relation_text (string)
+* confidence (A값을 포함한 문자열. 예: "Fact(0xC0)")
+* context_id (string)
+* source (string)
+* target (string)
+
+필드 누락 시 JSON 검증 FAIL.
+
+1-3. R/A 일관성
+
+* relation_code는 4단계 R 코드와 동일
+* confidence는 A 채널 값
+
+위 불일치 시 FAIL.
+
+1-4. 스키마 외 키 금지
+
+허용되지 않은 키 발견 시:
+
+* JSON Reject
+* Translator 호출 금지
+
+============================================================
+2. Strict Translator Persona Lock
+=================================
+
+구현 파일:
+
+* agent/prompt_lock.py
+
+2-1. 시스템 프롬프트 고정
+
+"너는 사고하지 않는다.
+입력된 JSON의 노드와 엣지를 문장으로 연결하라.
+정보를 추가하거나 생략하지 말라."
+
+2-2. 문장 생성 규칙
+
+* 형용사/부사 임의 추가 금지
+* 추정 표현 금지
+* JSON에 없는 숫자/수치 생성 금지
+
+2-3. 출력 검증기
+
+LLM 출력에서:
+
+* JSON에 없는 개념 등장 → FAIL
+* 외부 지식 등장 → FAIL
+* confidence 형식/스키마 위반 표현 → FAIL
+
+2-4. Abort 절차
+
+FAIL 발생 시:
+
+* 즉시 응답 중단
+* UNKNOWN 반환
+* 로그 기록
+
+============================================================
+3. Dynamic Information Monopoly
+===============================
+
+구현 파일:
+
+* reasoner/path_filter.py
+* agent/json_builder.py
+
+3-1. Best Path 유지
+
+4단계 Cost 최소 경로만 유지.
+다른 경로는 JSON에 포함 금지.
+
+3-2. Intent 기반 R 필터
+
+예:
+
+* "부작용" 질문 → R=0x22만 허용
+* R=0x20(긍정) 엣지 제거
+
+3-3. JSON 재구성
+
+필터링 후:
+
+* 불필요 node 제거
+* orphan edge 제거
+* search_depth 재계산
+
+3-4. 무관 엣지 포함 시 FAIL
+
+============================================================
+4. Variance-Based Answer Sizing
+===============================
+
+구현 파일:
+
+* agent/variance_controller.py
+
+4-1. R 분산 계산
+
+Var(R) = variance(R_codes)
+
+4-2. Threshold
+
+config.VAR_HIGH
+config.VAR_LOW
+
+4-3. 출력 모드
+
+Var ≥ VAR_HIGH:
+
+* 리포트 모드
+* 구조: 서론 → 본론 → 결론
+
+Var ≤ VAR_LOW:
+
+* 단답형 모드
+* 핵심 문장만 출력
+
+4-4. 사용자 길이 요청 무시
+
+사용자가 “길게 설명해” 요청해도
+Var_low이면 단답 유지.
+
+위반 시 FAIL.
+
+============================================================
+5. Evidence Citation System
+===========================
+
+구현 파일:
+* agent/citation_builder.py
+- citation_builder.py는 (문장 ↔ edge) 매핑을 생성하고, Translator는 그 매핑을 사용해 [Shard:context_id] 태그를 출력 문장에 삽입한다.
+
+5-1. Source Tracking 필드 유지
+
+Source Tracking 필드 유지 규칙:
+- timestamp 는 최상위 meta에만 둔다.
+- context_id 는 edge 필드로 둔다(필수). shard_origin, timestamp 는 최상위 meta에만 둔다.
+- 스키마 외 추가 키(예: edge.timestamp)는 금지(Reject).
+
+5-2. 각주 생성
+
+문장 생성 시:	
+
+[Shard:context_id]
+
+형식으로 태그 삽입.
+
+5-3. 문장-엣지 매핑
+
+각 문장은 최소 1개 edge 참조.
+
+참조 없는 문장 생성 금지.
+
+5-4. 역추적 검증
+
+태그([Shard:context_id])의 Shard 값은 meta.shard_origin과 일치해야 하며, context_id로 원본 위치를 복구 가능해야 함.
+
+복구 실패 시 FAIL.
+
+============================================================
+6. 통합 검증 규칙
+===========
+
+6-1. JSON Strictness Test
+
+* 무작위 키 삽입 시 Reject
+
+6-2. Persona Violation Test
+
+* 의도적 외부 정보 삽입 시 Abort
+
+6-3. Hallucination Zero Test
+
+* 그래프에 없는 개념 질문 → UNKNOWN
+
+6-4. Deterministic Output Test
+
+* 동일 JSON 100회 → 동일 출력
+
+============================================================
+Phase 5 최종 Gate
+===============
+
+1. LLM은 Logic_Map 외 정보 접근 0건
+2. JSON 스키마 위반 0건
+3. R/A 일관성 위반 0건 (ExportV5 기준). G(g_strength)는 내부 그래프/추론 단계에서만 검사하며 ExportV5에는 포함되지 않는다.
+4. 의도와 무관한 엣지 출력 0건
+5. 분산 기준 위반 출력 0건
+6. 근거 없는 문장 0건
+7. UNKNOWN 반환 정상 작동

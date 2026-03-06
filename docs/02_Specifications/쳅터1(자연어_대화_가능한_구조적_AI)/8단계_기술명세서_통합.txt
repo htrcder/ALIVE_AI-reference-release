@@ -1,0 +1,144 @@
+# 8단계_기술명세서_통합.txt (수정본)
+
+Phase 8: 감각 기관 이식 및 MVP 런타임 통합
+목표: 외부 웹을 탐색하는 감각 기관(Search/Crawler)을 부착하고, 실제 사용자와 대화 가능한 런타임 환경을 구축한다.
+
+---
+
+# A. 기술명세서 (SSOT / 불변 규칙)
+
+## A-0. 아키텍처 물리 법칙
+0-1. Stateful Kernel Hosting
+   * `kernel.py`는 무한 루프 프로세스이므로, 반드시 **Persistent Server (VPS/Local/Docker)** 환경에서 구동한다.
+   * Serverless(Cloudflare Workers/Pages) 환경에 커널을 직접 올리는 것은 금지한다.
+
+0-2. Isolation First (선 격리 후 처리)
+   * 외부 검색(Search/Crawling) 데이터는 반드시 `Quarantine` 영역을 거쳐 검증 후 Z-Shard로 진입한다.
+※ Quarantine 원문/본문 텍스트는 LLM에 전달 금지이며, 검증·베이킹 결과인 JSON(ExportV5)만 LLM 입력으로 허용한다.
+
+0-3. LLM 종속성 차단
+   * LLM 장애가 커널 장애로 전이되지 않도록 `try-except` 및 `timeout`으로 격리한다.
+
+---
+
+# B. 구현 세부정보 (Modules)
+
+## B-1. Sensory Layer (눈과 손) - [신규 추가됨]
+※ 처리 순서 불변: (1) Search 원문/HTML/JSON 수신 → (2) 즉시 Quarantine에 원문 저장/격리 → (3) Quarantine 내부에서만 parser로 본문 추출/정규화 → (4) ExportV5(JSON)만 Baker/Z-Shard 및 LLM 경로 허용
+   * `src/phase8/search_client.py`: WebProvider 구현체 (Google/SerpAPI 어댑터)
+	- security/quarantine.py 를 import 하는 thin wrapper(정책/로직은 security/quarantine.py 단일 SSOT)
+	※ [Phase 7 Kernel Constitution 준수] 검색 I/O 대기(Latency 0.5s+)가 Kernel Tick(10ms)을 파괴하지 않도록, 반드시 **비동기(AsyncIO) 또는 별도 	스레드(Threading)**로 구현하여 Non-blocking을 보장한다.
+   * `src/phase8/parser.py`: HTML Sanitizer (본문 추출)
+   * security/quarantine.py: 외부 데이터 격리소(SSOT)
+※ Web 검색은 Phase3 규격을 따른다: WebProvider 인터페이스로 추상화하며, 테스트 환경에서는 고정 fixture 데이터로 대체한다.
+
+## B-2. Runtime Adapter (입)
+   * `src/runtime/api_server.py`: FastAPI 기반. 커널의 EventQueue에 User Query를 넣고(Push), 결과를 기다리는(Await) 비동기 어댑터.
+※ API는 Phase7 Kernel State Machine을 존중한다: READ_ONLY 상태에서는 write/learn/goal 관련 호출을 금지하고, USER_QUERY read 응답만 허용한다.
+※ API 대기(Await)는 커널 루프를 블로킹하지 않는 방식(비동기 Future/Queue)으로 구현한다.
+※ Await는 반드시 timeout을 가지며, timeout/취소/커널 상태 전이(READ_ONLY/DEGRADED) 시 표준 에러 응답으로 즉시 반환한다.
+
+## B-3. LLM Connection (번역기)
+   * `src/runtime/llm_client.py`: Local vLLM 또는 Remote API 연결. Strict JSON 스키마 강제.
+※ LLM 입력은 Phase3 규격을 따른다: ExportV5 정규화를 거친 JSON만 전달한다.
+※ Phase3 원본 Logic_Map(evidence 포함)은 내부 판정/저장용이며, LLM에 직접 전달 금지.
+※ Translator 시스템 프롬프트 고정: "너는 사고하지 않는다. 입력된 JSON만 문장으로 변환하라."
+※ 사용자 질문 원문(자연어) 및 검색 원문/본문 텍스트는 LLM에 절대 전달 금지.
+※ LLM payload는 ExportV5(JSON) 단일 객체만 허용.
+※ ExportV5 meta에는 Phase3/ExportV5 스키마에서 허용한 키만 포함한다(임의 키 추가 금지).
+※ question_hash 등 비식별 식별자는 LLM payload가 아닌, API/로그/요청 컨텍스트(LLM 외부)에서만 사용한다.
+※  ExportV5(JSON) 최상위 키는 meta, nodes, edges만 허용한다. 최상위에 question/raw/snippet/html/text 등 자연어 원문을 담는 키는 금지하며(존재 시 Abort), 증거 참조는 Phase3/5 ExportV5 규격을 따른다.
+(1) edge.context_id 및 citation_builder의 문장↔edge 매핑으로만 표현한다.
+(2) ExportV5 meta에는 스키마에서 허용한 키만 포함하며,
+    meta.evidence와 같은 임의 키는 금지한다(존재 시 Abort).
+
+---
+
+# C. 구현 세부일정 (4주)
+
+## Week 1 — Runtime API Server (Step 1)
+
+FastAPI로 POST /ask 구현
+Kernel Event Loop와 API 비동기 통신 연결 (EventQueue push → RESPOND 상태 전이 확인)
+기본 타임아웃/예외 핸들링(요청 취소 시 커널 블로킹 금지)
+
+Gate:
+curl/Postman으로 POST /ask 호출 시 Reflex/Reasoner 경로로 응답 반환
+동시 10요청에서 데드락/무한대기 없음
+API 장애가 Kernel Tick(10ms) 드리프트를 유발하지 않음
+
+## Week 2 — Mock LLM 연결 & Strict Gate (Step 2)
+
+MockProvider 연결 (실제 LLM 연결 금지)
+Translator는 ExportV5 JSON만 입력으로 사용 (원문 직접 참조 금지 유지)
+Strict JSON 검증(스키마 위반 시 Abort)
+Abort 동작 시 UNKNOWN 표준 반환 및 로그 기록 확인
+
+Gate:
+고정 입력에 대해 Mock LLM 응답이 Strict JSON을 통과
+스키마 오류 유도 테스트 시 Abort 정상 동작
+LLM 타임아웃 시 커널은 READ_ONLY/UNKNOWN 처리로 안전 복귀
+
+## Week 3 — Sensory Organs (Web Search) (Step 3)
+
+검색 API 연동 및 HTML 파서 구현
+Core A(Responder/Reasoner)가 USER_QUERY 처리 중 WebProvider 호출 가능하도록 연결
+Farmer는 IDLE 상태에서만 배경 수집(선택)
+USER_QUERY 중 실웹 호출로 얻은 모든 외부 데이터는
+“응답 생성 전에” Quarantine에 원문 저장 → ExportV5로 정규화/베이킹 → Z-Shard 저장
+Reasoner는 Z-Shard에 저장된 slot_id 기반 edge/context_id 참조만으로 답변을 구성한다.
+라이브 원문/HTML/본문 텍스트를 직접 참조하는 것은 금지한다.
+(evidence는 ExportV5 meta가 아닌, edge/context_id 기반 참조를 의미한다.)
+
+
+Gate:
+
+(CI/테스트) 고정 fixture("트럼프 관세")로 Quarantine→ExportV5→Z-Shard 베이킹 성공
+Reasoner가 slot_id 기반 증거 참조로 답변 생성
+(수동/로컬) 실웹 검색은 참고 검증(비필수)
+
+## Week 4 — 실제 LLM + UI + Stability (Step 4~5 통합)
+
+실제 LLM(Llama3 등) 연결
+Timeout/예외 발생 시 표준 UNKNOWN 반환
+Strict Translator 규칙 유지(ExportV5 JSON only)
+Streamlit 또는 Cloudflare Pages(Frontend Only)로 채팅 UI 구현
+UI는 API 호출만 수행 (Kernel 직접 접근 금지)
+24시간 연속 가동 테스트 (Memory Leak 체크)
+인터넷 단절 시 예외 처리 테스트
+
+Gate:
+
+웹 UI에서 질문 → API → Kernel → (Search/Reasoner/LLM) → Answer → UI 출력 성공
+24시간 연속 가동 중 커널 크래시 0회
+
+---
+
+# Phase 8 사용자 관점 완료 Gate (User-Level MVP Gate)
+
+아래 5개 조건을 모두 만족해야 Phase 8을 “실제 사용 가능” 상태로 선언한다.
+
+1) 질문-응답 정상 동작
+   - 웹 UI 또는 API를 통해 질문 입력 시,
+   - Kernel → Reasoner → LLM → 응답이 정상 반환된다.
+   - 평균 응답 시간은 합리적 범위(로컬 기준 수 초~수십 초 이내)이며, 무한 대기 없음.
+
+2) 검색 기반 보강 동작
+   - 내부 지식이 없는 질문에 대해 WebProvider 호출이 발생한다.
+   - 외부 데이터는 반드시 Quarantine → ExportV5 → Z-Shard 경로를 거친다.
+   - 동일 질문 재질의 시, 재검색 없이 내부 지식으로 응답 가능해야 한다.
+
+3) Strict Translator 보존
+   - LLM 입력은 ExportV5(JSON) 단일 객체만 허용한다.
+   - JSON 외 자연어/HTML/snippet/evidence/raw 데이터가 LLM에 전달되지 않는다.
+   - JSON 위반 시 즉시 Abort 또는 표준 에러 반환한다.
+
+4) 장애 격리 동작
+   - 인터넷 단절 또는 LLM 장애 발생 시,
+   - Kernel은 종료되지 않으며,
+   - 표준 에러 응답 후 정상 상태로 복귀 가능해야 한다.
+
+5) 장시간 안정성
+   - 24시간 연속 구동 중 커널 크래시 0회.
+   - 데드락, 무한 Await, 메모리 폭증 현상 없음.
+   - READ_ONLY 상태 전이 및 복귀가 정상 동작한다.

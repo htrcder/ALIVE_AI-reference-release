@@ -1,0 +1,402 @@
+# 기술명세서1단계_구현_세부정보.txt
+
+---
+
+# 🔷 명세서 1단계
+
+# 「입력 분석 및 탐색 전략 계층」 – 세부 구현 명세
+
+---
+
+# 0. 전역 원칙
+
+* 벡터/임베딩/LSH 금지
+* 모든 탐색은 결정론적이어야 한다
+* 근거 없는 생성 금지 (UNKNOWN 우선)
+* Max repairs = 2
+* 동일 입력 → 동일 출력
+- 모듈 공개 엔트리는 src/agent.py, src/router.py, src/reasoner.py, src/extract.py로 고정하고, Phase1 세부 구현은 src/phase1/*에 둔다(Thin wrapper로 연결).
+
+---
+
+# 1. Cognitive Dynamic Gating
+
+## 1.1 Complexity Score (Cs)
+
+```
+Cs = normalize( Σ IDF(entity) + SyntaxComplexityScore )
+SyntaxComplexityScore = min(1.0, token_count / 50)
+
+normalize(x) = clamp((x - min_x) / (max_x - min_x), 0, 1)
+min_x = 0
+max_x = 20.0
+
+```
+- token_count는 canonicalize 이후 whitespace 토큰 개수로 정의한다.
+- canonicalize는 router.py의 canonicalize()를 SSOT로 한다.
+- max_x는 config 상수로 고정한다. (CS_MAX_X = 20.0)
+- entity 후보는 canonicalize 후 token 후보 중 Mass(IDF) 상위 ENTITY_TOP_K개로 고정한다.
+- 동점일 때는 (1) 더 긴 토큰(문자 길이) 우선, (2) 그다음 사전식(lexicographic) 오름차순으로 결정한다.
+- 최종 entity list는 사전식이 아니라 "점수 내림차순 + tie-break 규칙"으로 고정한다.
+
+
+범위: 0 ~ 1
+
+### 정책 (명세서 수치 고정)
+
+| Cs 구간          | 정책                             |
+| -------------- | ------------------------------ |
+| Cs < 0.2       | max_loops = 0, AutoGap = False |
+| 0.2 ≤ Cs ≤ 0.7 | max_loops = 4                  |
+| Cs > 0.7       | max_loops = 8, depth += 1      |
+
+- Cs > 0.7 구간의 depth += 1 적용 후 depth = clamp(depth, 1, 6) 를 반드시 수행한다.
+- Cs<0.2 구간에서 캐시 히트 시에만 답변 가능하며, 캐시 미스면 UNKNOWN을 반환한다. (근거 없는 생성 금지 준수)
+- Cs < 0.2 AND cache miss 인 경우: warm-up / build_graph / pruning / correction / disambiguation 전부 실행 금지, 즉시 UNKNOWN 반환.
+- AutoGap 기본값: Cs ≥ 0.2 인 경우 AutoGap = True 로 고정한다.
+- AutoGap=True여도 repairs_count>=2면 즉시 UNKNOWN(이미 있음)
+
+- cache_key = canonicalize(query)
+- cache는 READ_ONLY 조회만 가능하며, cache miss 시 bake/탐색 금지
+- cache는 "과거에 근거가 함께 저장된 AnswerRecord"만 반환 가능하다.
+- AnswerRecord는 (answer_text, evidence_path_ids, evidence_slot_ids)를 포함해야 하며, evidence 없으면 cache hit로 인정하지 않는다.
+
+### AutoGap 동작 정의 (스위치 의미 고정)
+
+- AutoGap=False: Missing Link 재검색(갭 타게팅)을 수행하지 않는다. 근거 부족이면 UNKNOWN으로 종료.
+- AutoGap=True: Missing Link만 제한적으로 재검색한다.
+- 재검색 횟수 제한: 최대 2회 (Max repairs = 2를 그대로 적용)
+- AutoGap 실행 주체: correction.py (Missing Link 재검색 로직)
+- AutoGap 트리거: IncompleteLogicError 발생 AND AutoGap=True 일 때만
+- 재검색 횟수 카운트는 repairs_count로 관리하며, repairs_count >= 2면 즉시 UNKNOWN
+
+
+## 1.2 Target Category SSOT (Intent Tag)
+
+- Target Category(상위 16bit 카테고리 태그)의 SSOT는 router.py 이다.
+- router.route(canonical_query, entity_candidates, disambig_hints) -> RouteDecision 을 반환하며,
+  RouteDecision.target_category_hi16 가 Phase1 전체의 단일 Target Category 로 사용된다.
+- disambig_hints는 "최종 disambiguation 결과"가 아니라, extract가 생성한 pre_disambig_hints(후보 의미 힌트)만 의미한다.
+- pruning.py / disambiguation.py 는 target_category_hi16 를 입력으로만 받으며 자체 추론/재계산을 금지한다.
+- target_category_hi16 산출 규칙(결정론 고정):
+  1) pre_disambig_hints(=extract가 생성한 후보 의미 힌트)가 있으면, 그 힌트의 category_hi16 를 1순위로 사용한다.
+  2) 없으면 entity_candidates(top-K) 의 category_hi16 빈도 최다값을 사용한다.
+  3) 동률이면 category_hi16 값이 더 작은 쪽을 선택한다.
+- target_category_hi16 는 Warm-up / build_graph / pruning / correction 전 과정에서 동일해야 한다.
+- 최종 disambiguation 결과는 RouteDecision을 재작성하지 않는다(SSOT 불변). 대신 answer path 선택/필터링에만 사용한다.
+
+
+---
+
+# 2. Statistical Entity Extraction
+
+## 2.1 Mass(word)
+- IDF(entity) = Mass(canonical_token(entity)) 로 정의한다.
+- canonical_token(entity) = canonicalize(query)로부터 얻은 “원 토큰(surface token)” 자체
+- 즉, Phase1에서 IDF와 Mass는 동일 수식/동일 값으로 취급한다.
+- disambiguation은 “그래프 진입(의미 선택)”에만 사용하며, IDF 통계에는 관여하지 않는다.
+- Phase1에서 disambiguation은 "탐색 그래프 진입 시점"에만 적용하며, canonicalize/alias 결과는 엔티티 후보 생성용으로 유지한다.
+- alias-resolve는 “동일개체 병합/키 정규화”에만 사용하며, Mass/IDF 계산 입력 토큰을 바꾸지 않는다.
+- 동일개체 병합이 필요하면, IDF 계산 “후”에 canonical_id로만 합치고, 점수/정렬은 원 토큰 기반으로 고정한다.
+- 동점이면 사전식 오름차순.
+
+- alias 테이블의 '인위적인 가중치' 사용은 금지하나,
+Phase1에서 DF/IDF 통계는 “표면형(원 토큰)” 기준으로만 집계하며, alias-resolve에 의한 DF 합산(통계 병합)은 Phase1에서 금지한다.
+
+- IDF(entity) = max(0.0, Mass(canonical_token(entity))) 로 clamped 한다.
+- Global_IDF = max(EPS_IDF, mean(IDF(entity_i))) 로 정의한다.
+- EPS_IDF = 1e-6 (config 고정값)
+- log는 자연로그(ln)로 고정한다.
+
+- alias-resolve는 동일개체 표면형 통합만 수행하며,
+엔티티 추출 및 중요도(Mass/IDF) 계산에는 관여하지 않는다.
+
+※ 기술명세서의 “사전(Dictionary) 없이”란, 엔티티 중요도/후보선정을 ‘룰 기반 사전’으로 하지 않고 stats.log 기반 IDF(통계)로만 한다는 뜻이다.
+※ alias 테이블은 “표면형 통합(동일 표기 정규화)”을 위한 예외적 정규화 레이어이며, 중요도/후보선정/깊이결정 규칙을 절대 대체하지 않는다.
+
+```
+Mass(word) = ln(TotalDocs / (1 + DF(word)))
+```
+
+## 2.X DF / TotalDocs 저장 규칙 (결정론/재시작 보장)
+
+- DF(word)와 TotalDocs는 "런타임 메모리 변수"로만 두면 안 된다.
+- DF/TotalDocs 갱신은 stats.log(append-only)로 기록한다. (slots.log 포맷과 분리)
+- 재시작 시 stats.log replay로 DF/TotalDocs를 복원한다.
+- master_registry.json(또는 캐시 파일)은 "가속용 스냅샷"일 뿐 SSOT가 아니다.
+- 값이 다르면 stats.log replay 결과를 정답으로 사용한다.
+- slots.log는 DF/TotalDocs에 관여하지 않는다(완전 분리).
+- Doc 단위 정의: Doc = stats.log에 append되는 "외부 지식 입력 문서 commit" 1건으로 고정한다.
+- DF(word): 해당 Doc에 word가 1회 이상 등장하면 +1 (중복 카운트 금지)
+- TotalDocs: stats.log replay로 누적된 Doc 수(=item_count)
+- master_registry.json은 entity/address 캐시로만 사용한다(SSOT 아님).
+- stats 스냅샷은 stats_snapshot.json으로 분리한다(SSOT 아님, SSOT는 stats.log).
+- DF/TotalDocs 갱신은 "쓰기 이벤트(새 Doc commit)"에서만 발생한다. 읽기/탐색 중에는 stats 갱신 금지.
+- 시스템 생성 슬롯(definition/warm-up 결과 등)은 stats.log에 기록하지 않으며 TotalDocs/DF에 반영하지 않는다.
+
+
+## 2.2 Dynamic Depth
+
+```
+Global_IDF = 평균 IDF(entity_i) (질문 내 추출 엔티티 기준)
+depth = int(log(Global_IDF) * alpha)
+
+```
+- depth = clamp(int(log(Global_IDF) * alpha), 1, 6)
+
+
+* alpha = config 고정값
+* depth 범위: 1~6
+
+---
+
+# 3. Knowledge Warm-up
+
+- definition 슬롯의 logical key: (entity_id, relation_id="definition", object_type="text")
+- 최소 payload: {text, source, created_at, confidence} (confidence 없으면 1.0 고정 등)
+- stats.log의 Doc은 "외부 지식 입력 문서"만 카운트하며, 시스템 생성 슬롯(definition 등)은 TotalDocs/DF에 반영하지 않는다.
+
+- created_at = slots.log append sequence number.
+
+## 3.1 Black Hole Detection
+
+### registry_entities 정의 (검사 기준 고정)
+
+- registry_entities = (slots.log replay + theme__z1.zbin 인덱스)로 구성된 “현재 저장소에 존재하는 엔티티 집합”
+- alias로 들어온 엔티티는 canonicalize/alias-resolve 후에 membership 검사한다.
+- definition 슬롯(정의/설명)이 없는 엔티티는 unknown으로 간주한다.
+- master_registry.json은 부팅 가속 캐시이며, 존재 여부 판정의 최종 근거로 사용하지 않는다.
+
+## 3.2 Warm-up Loop
+
+For each unknown entity:
+
+* baker.generate_1hop_definition(entity)
+* 저장소에 정의/속성 슬롯 생성
+* 실패 시 해당 엔티티는 UNKNOWN 후보 유지
+
+Warm-up 완료 후에만 build_graph 수행.
+
+---
+
+# 4. Divergence Deepening
+
+- max_loops 하드 상한: MAX_LOOPS_HARD = 10
+- deepening으로 증가한 max_loops도 하드 상한을 넘지 못한다(clamp).
+
+## 4.1 Divergence Score
+
+- 상충 판정은 "현재 loop에서 수집된 evidence set" 기준으로 수행한다(SSOT 저장 상태와 분리).
+- tombstone/deleted slot은 divergence 비교에서 제외한다.
+- Focus_Node가 설정되면, 다음 loop의 seed/start node는 Focus_Node로 강제한다.
+- Focus_Node가 없는 경우만 기본 seed 규칙(entity top-1 등)을 사용한다.
+
+* 긍정/부정 충돌
+* 원인/결과 모순
+* 동일 노드 상반 속성
+
+DivergenceScore >= 1.0 감지 즉시(동일 루프 내) 아래를 적용:
+- +2 loop 증가는 '다음 loop budget'에 즉시 반영한다(현재 loop는 그대로 마무리).
+```
+max_loops += 2
+Focus_Node = conflicting_node
+```
+
+### DivergenceScore 누적 규칙 (중복 카운트 방지 포함)
+
+- 충돌 1건 감지 시 DivergenceScore += 1.0
+- "충돌 1건" 정의:
+  동일 (subject, relation)에서 서로 상충하는 값이 동시에 존재하는 경우
+- 같은 충돌은 한 루프 내에서 중복 카운트하지 않는다 (dedupe set 사용)
+- 루프가 끝나면 dedupe set 초기화
+- DivergenceScore >= 1.0 이면 즉시 deepening 트리거
+
+
+
+
+---
+
+# 5. Contextual Pruning
+
+## 5.1 좌표 태그 매칭
+- Target Category는 router.RouteDecision.target_category_hi16 를 SSOT로 사용한다(자체 계산 금지).
+
+
+* 상위 16bit 카테고리 불일치 → prune
+
+## 5.2 Co-occurrence Density
+
+- freq(X), joint_freq(A,B)는 "현재 평가 중인 단일 item(payload text)" 내 토큰 기준으로 계산한다.
+- joint_freq(A,B) = A와 B가 동시에 포함된 문장 수
+- 문장 포함 판정은 canonicalize 후 whitespace split 토큰에 canonical_token(X)가 1회 이상 존재하면 "포함"으로 간주한다.
+- freq(X) = 해당 item을 문장 단위로 분할했을 때, X가 1회 이상 포함된 문장 수
+- 계산 대상 토큰은 canonicalize(text) 후 whitespace split 토큰으로 고정한다.
+- SentenceSplit: [".", "?", "!", "\n"] 를 구분자로 사용하며, 연속 구분자는 1개로 취급한다.
+- 빈 문장은 제외한다.
+- Focus_Node가 설정된 loop에서는 density 계산의 B를 Focus_Node로 사용하고, Focus_Node가 없으면 top-1 엔티티를 사용한다.
+
+```
+density(A,B) = joint_freq(A,B) / min(freq(A), freq(B))
+```
+
+density < threshold → prune
+threshold = 0.15  (config 고정값)
+config 키: PRUNE_DENSITY_THRESHOLD = 0.15
+
+- density 계산의 B는 다음 우선순위로 결정한다:
+  1) Focus_Node가 설정되어 있으면 B = Focus_Node
+  2) Focus_Node가 없으면 B = entity_candidates 중 Mass 1위(top-1)
+- 이 규칙은 pruning 내부에서 재산출하지 않으며, loop 단위로 고정된다.
+
+
+- 금지: pruning/disambiguation 내부에서 Target Category 재산출(재계산/재투표) 수행 금지.
+
+
+---
+
+# 6. Self-Correction & Physical Backtracking
+
+## 6.1 L_score
+
+논리 완결성:
+
+* 원인
+* 과정
+* 결과
+
+부족 시 IncompleteLogicError
+
+- 원인/과정/결과 충족 여부는 evidence_path 내 relation_id가 (CAUSE, PROCESS, RESULT) 3종을 각각 최소 1개 포함하는지로 판정한다.
+- relation_id 매핑(CAUSE/PROCESS/RESULT)은 reasoner.py 상수 테이블로 고정하며 런타임 학습/추론 금지.
+
+
+## 6.2 Missing Link 재검색
+
+* 전체 재탐색 금지
+* Missing node만 재탐색
+
+- Missing Link는 (원인, 과정, 결과) 3단 중 누락된 role의 relation_id 집합으로 정의한다.
+- Gap query는 단일 재검색 호출(=one query)로 수행하며, 토큰은 [missing_role, focus_node(optional), top_entity] 최대 3개로 제한한다.
+
+
+## 6.3 VoI 기반 평가
+
+Value-of-Information 상승 없으면:
+
+```
+backtrack()
+```
+
+## 6.4 Max repairs
+
+* 쿼리당 2회 제한
+
+---
+
+# 7. Semantic Disambiguation
+실 구현은 disambiguation.py, extract/router는 호출 지점
+
+## 7.1 Context Scan
+
+* 주변 단어 분석
+
+## 7.2 Tag Density Matching
+
+* 후보 의미들의 태그 분포 비교
+* 최적 의미 선택
+
+- alias resolve 결과와 disambiguation 결과가 충돌하면, 그래프 진입점/후보 경로 필터링(=reasoner 단계)에서는 disambiguation을 우선한다. 단, router.target_category_hi16 및 entity_candidates(추출 결과)는 변경하지 않는다(SSOT 불변).
+- disambiguation은 target_category_hi16 를 입력으로 받아 후보 의미를 필터링/스코어링한다.
+- disambiguation이 최종 선택한 의미의 category_hi16 는 router.target_category_hi16 를 변경하지 않는다(SSOT 불변).
+  대신 reasoner의 그래프 진입점/후보 경로 필터링에만 사용한다.
+
+
+- 금지: pruning/disambiguation 내부에서 Target Category 재산출(재계산/재투표) 수행 금지.
+
+
+---
+
+# 8. Safety Circuit Breakers
+
+## 8.1 IGR Monitoring
+
+- N = 10 고정 (평가 윈도우 크기)
+- new_facts_window: “현재 윈도우(N개)에서 처음 등장한 logical key 수”
+	- logical key = (subject_id, relation_id, object_id/type)
+	- overwrite(동일 logical key의 값 변경)는 new_facts로 카운트하지 않는다.
+- IGR_t = new_facts_window / N
+- IGR_(t-1) = 직전 윈도우(N개)의 new_facts_window / N
+- ΔIGR = |IGR_t - IGR_(t-1)|
+- Cut-off 조건: 윈도우가 2개 이상일 때, ΔIGR < 0.05 이면 cut-off
+- 윈도우 2개 미만이면 ΔIGR 판정 스킵(계속 진행)
+- division 방지: 윈도우가 미완성(items_read_window < N)인 경우 IGR/ΔIGR 판정을 스킵한다.
+
+
+## 8.2 탐색 루프 감지
+
+A→B→C→A → 즉시 탈출
+- 루프 판정 키 = 방문 노드의 canonical_id
+- 동일 키가 4-step 이내에 재등장하면 루프로 간주하고 즉시 탈출한다.
+- 루프 감지 시 현재 궤도를 종료하고 상위 노드로 backtrack/jump 한다.
+- 루프 감지 시 목적지: 직전 2-step 전에 있던 노드(=2 hops back)로 backtrack한다.
+- 2 hops back이 불가능하면 root로 jump한다.
+
+
+## 8.3 Max repairs 초과 시 UNKNOWN
+
+---
+
+# 9. SSOT 정책
+
+| 데이터 유형 | SSOT |
+|---|---|
+| 관계 payload | Registry.shard_map에 매핑된 각 shard의 .zbin (단일 파일 고정 아님) |
+| history | slots.log |
+| payload | .zbin |
+| cache | SSOT 아님 |
+| stats (DF/TotalDocs) | stats.log |
+
+- Stats SSOT (DF/TotalDocs): stats.log (append-only). stats_snapshot.json은 가속 스냅샷이며 SSOT가 아니다.
+- stats.log 불일치 발견 시도 READ_ONLY로 전환한다(동일 정책 적용).	
+- SSOT 판정 범위는 (관계 payload/history/payload/stats) 4개이며, cache는 SSOT 판정에서 제외한다.
+- stats SSOT 불일치란: stats.log 레코드의 CRC/포맷 검증 실패 또는 replay 중 단조 증가 규칙 위반(예: TotalDocs 감소) 발견을 의미한다.
+- stats_snapshot.json과의 값 차이는 불일치가 아니며 snapshot은 무시하고 stats.log replay를 정답으로 사용한다.
+
+SSOT 불일치 → READ_ONLY 전환
+
+### SSOT 불일치 판정 기준 (체크 방법 고정)
+
+- logical key = (subject_id, relation_id, object_id/type)로 정의한다.
+- slot_id가 없으면 logical key를 기준으로 불일치를 판정한다.
+- 동일 slot_id(또는 동일 logical key)에 대해:
+  theme__z1.zbin(관계 payload)에서 참조되는 payload CRC != (slots.log replay로 확정된 주소가 가리키는) .zbin payload CRC 이면 불일치로 판정한다.
+- 불일치 발견 시 즉시 READ_ONLY 모드로 전환한다.
+- 해당 write는 거부한다.
+- Recovery.log에 (slot_id, 원인, 시각, CRC쌍)을 기록한다.
+※ Phase1은 SSOT 불일치 “감지/신호(예: 예외/에러코드)”까지만 담당한다.
+※ READ_ONLY 전환/Recovery.log 기록 등 저장계층 조치는 Kernel(저장 헌법/상위 Phase)에서 처리한다.
+- payload 주소의 최종 SSOT는 slots.log replay 결과이며, theme__z1.zbin은 그 주소를 참조하는 관계 인덱스다.
+
+
+---
+
+# 10. Agent Pipeline (최종 흐름)
+
+1. canonicalize
+2. alias resolve
+- alias-resolve는 표면형 통합(동일개체 표기) 만 수행한다.
+엔티티 추출/중요도는 stats.log 기반 IDF만 사용하며, alias 테이블은 중요도 계산에 영향 금지.
+3. extract entities
+4. compute IDF / Mass
+5. compute Cs (Complexity Score)
+6. router.route(...)로 RouteDecision.target_category_hi16 확정 (SSOT)
+7. apply gating (max_loops/depth/AutoGap)
+8. semantic disambiguation은 “의미 선택/그래프 진입점·경로 필터링”에만 사용 (RouteDecision 불변)
+9. warm-up (blackhole → bake)
+10. build_graph
+11. divergence handling
+12. pruning
+13. correction/backtracking
+14. safety breakers
+15. return result / UNKNOWN
+

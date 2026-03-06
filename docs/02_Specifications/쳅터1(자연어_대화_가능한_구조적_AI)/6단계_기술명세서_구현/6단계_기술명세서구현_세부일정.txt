@@ -1,0 +1,255 @@
+## 6단계_기술명세서_구현_세부일정.txt
+
+Phase 6: 자가 발전 및 유지관리
+총 기간: 7주
+
+목표:
+
+1. 자율 학습 엔진 완성
+2. 테마 재정리 및 오토 디프래그 자동화
+3. 목표 생성 및 검증 루프 완성
+4. 엔트로피 감쇠 시스템 구현
+5. 수학적 복원 엔진 구현
+6. 미래 정보 트리거 시스템 구축
+7. 클라우드 검역 및 무결성 보안 확립
+
+---
+
+Week 0 — Genesis Bootstrapping (Startup Routine)
+
+0-1. Zero-State Detection
+if PNG_Count == 0 → Genesis Mode 진입
+
+0-2. Seed Injection
+["세계사 연표","기초 과학 공리","최신 경제 뉴스"]를 Pending_Queue 강제 삽입
+
+Gate:
+- 빈 저장소에서 1개 이상 자동 베이킹 시작
+
+
+## Week 1 — Core B (Farmer) 자율 학습 엔진
+
+1-1. Gap Discovery 구현
+
+* Edge 부족 노드 탐지
+* 논리 점수 낮은 노드 탐지
+* Curiosity Queue 등록
+
+1-2. Idle-Time Baking 스케줄러
+
+* CPU 사용률 기준 Idle 판정
+* Idle 상태에서 웹 탐색 수행
+
+1-3. Dual-Core 전략 구현
+
+* Core A (Responder)
+* Core B (Farmer)
+* Safe Pause 인터럽트 로직
+
+1-4. Source-Aware Trust Scoring
+
+* Fact Source: A=0xC0
+* Opinion Source: A=0x80 + R=0x90 격리 저장
+
+Gate:
+
+* 유저 입력 시 Core B 즉시 정지
+* Source별 A값 정확 부여
+
+---
+
+## Week 2 — Curiosity Engine & Self-Directed Research
+
+2-1. Curiosity Score 계산
+
+* Density 낮음 탐지
+* R 충돌 탐지
+
+2-2. Curiosity Priority 큐 정렬
+
+2-3. Self-Directed Orbit 생성
+
+* 신규 테마 궤도 자동 생성
+
+Gate:
+
+* 데이터 밀도 낮은 좌표 자동 감지
+* 우선순위 큐 정상 동작
+
+---
+
+## Week 3 — Autonomous Defrag & Re-Sharding
+
+3-1. Density Trigger 구현
+
+* PNG Density ≥ 85%
+* File Size > 10MB
+
+3-2. Mitosis 분할 로직
+
+theme.png → theme__s1.png, theme__s2.png
+* X좌표 기준 마이그레이션
+
+3-3. Coordinate Immutability 검증
+
+* (x, y) 논리 좌표 변경 금지
+
+3-4. LRU-Decay Eviction
+
+* A값 낮음
+* 조회 빈도 낮음
+
+3-5. Semantic Re-grouping
+
+* Top Tag Density 계산
+* 100개 이상 샤드 시 폴더 재배치
+* config 라우팅 테이블 갱신
+
+Gate:
+
+* 논리 좌표 변동 0건
+* Defrag 후 탐색 성능 저하 0
+
+---
+
+## Week 4 — Goal Generator (Core C)
+
+4-1. Goal Whitelist 제한
+
+* 학습 지연 해소
+* 논리 정합성 강화
+* 성능 최적화
+* 보안 무결성
+
+4-2. Goal 입력 통합
+
+* Curiosity Queue
+* Acceptance Fail
+* 운영 경보
+
+4-3. Subgoal Decomposition
+
+* 자료 수집
+* 교차 검증
+* 논리 적층
+* 요약
+
+
+* goals_snapshot.json 체크포인트
+
+Gate:
+
+* Whitelist 외 목표 생성 0건
+* Priority 계산 오류 0
+
+---
+
+## Week 5 — Goal Validation & Safety
+
+5-1. Edge Density +20% 검증
+
+5-2. ΔDensity 및 L_c 개선율 5% 미만 시 자가 튜닝
+
+5-3. Resource Conflict 해결
+
+* Recency_Bonus 낮은 목표 Suspend
+* Recency_Bonus는 최근 72시간 내 해당 Goal(또는 관련 Shard)이 재등장한 횟수를 0~10 정수로 클램프한 값이다.
+
+5-4. Constitution_Checker 통과 의무
+
+5-5. Anti-Reward Hacking Watchdog
+
+5-6. Hard Cap 적용
+
+* CPU ≤ 20%
+* IO ≤ 10%
+* Time ≤ 3600초
+
+5-6-1. IGR Abort 조건
+IGR (Information Gain Ratio) < 0.05일 경우 Goal 즉시 Abort(폐기).
+
+Gate:
+
+* Constitution 위반 시 Rollback 100%
+* 자원 초과 실행 0건
+- Budget_Limit 초과 Goal 즉시 Abort 100%
+- Constitution 위반 Goal은 Blacklist Registry에 등록 100%
+
+
+
+
+
+
+---
+
+## Week 6 — Entropy Physics & Orbital Restoration
+
+6-1. λ Decay 공식 구현
+Score_new = Score_old * e^{-λΔt}
+
+6-2. 테마별 λ 차등 적용
+
+* 정치/경제 λ=0.5
+* 역사/과학 λ=0.001
+
+6-3. Orbital Restoration
+
+* y=ax+b 역산
+
+6-4. Heuristic Repair
+Restore(P) = Σ(Neighbors*G)/Count
+
+Gate:
+
+* Decay 계산 오차 0
+* 복구 시 좌표 불변 유지
+
+---
+
+## Week 7 — Future Trigger & Cloud Quarantine
+
+7-1. Time-Lock 저장
+
+* A 채널 FLAG_PENDING
+
+- FLAG_PENDING(00) → ACTIVE(11) 비트 플립 규격을 고정 적용
+
+
+7-2. Auto-Wake
+
+* t_now ≥ t_future
+* A 채널 Active 플립
+
+- 매일 시스템 부팅 시 또는 agent.ask() 실행 시 스캔 수행
+
+7-3. Quarantine Vault
+
+* quarantine.png 저장
+
+7-4. HMAC-SHA256 검증
+
+* Timestamp 오차 ≤ 5초
+
+7-5. RGBA 프로토콜 감사
+
+* 위반 시 폐기
+
+7-6. Atomic Merge
+
+Gate:
+
+* 검역 없이 Main 저장 0건
+* HMAC 미검증 통과 0건
+
+---
+
+## Phase 6 최종 Gate
+
+1. Idle 학습 중 유저 요청 발생 시 Safe Pause는 Phase 7 Watchdog/Suspend 규격 준수(30ms 내 Safe-point ACK, ACK 이후 정리/flush 최대 0.1초).
+2. 논리 좌표 (x,y) 변경 0건.
+3. Goal Whitelist 외 생성 0건.
+4. λ 감쇠 공식 정확 적용.
+5. 복구 알고리즘 후 궤도 이탈 0건.
+6. FLAG_PENDING 자동 각성 정상 작동.
+7. HMAC 검증 실패 데이터 저장 0건.
+8. Quarantine 우회 저장 0건.

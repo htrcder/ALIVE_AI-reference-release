@@ -1,0 +1,372 @@
+# 7단계_기술명세서_구현_세부정보.txt
+
+---
+
+## Phase 7: Runtime Kernel & Distributed Intelligence
+
+목표:
+단일 노드 AI를 **운영체제 수준의 안정성 + 클러스터 확장성**으로 승격한다.
+
+---
+
+# 0. 전역 불변 규칙
+
+0-1. Tick Invariance
+
+* Drift 측정은 wall-clock이 아닌 monotonic clock 기준으로 수행한다. Drift는 “이상적 tick 스케줄(10ms*n)” 대비 실제 wake-up 시각의 편차로 정의하며, 단일 tick 편차가 ±1ms를 초과하면 DEGRADED로 전이한다.
+
+* Kernel Tick = 10ms (100Hz) 고정
+* Drift 허용 오차 ±1ms
+
+0-2. Deterministic Replay
+
+* 동일 slots.log + recovery.log → 동일 상태 100% 복원
+
+0-3. Safety Priority
+
+* Governance > User Query > Goal > Maintenance
+
+---
+
+# 1. Kernel Heartbeat & Runtime Core
+구현 파일:
+
+* kernel.py
+
+1-1. Main Loop 구조
+
+```
+while running:
+    heartbeat()
+    process_event()
+    checkpoint_if_needed()
+```
+
+- Event Queue는 InputQueue(USER_QUERY), GoalQueue(GOAL_TASK), MaintenanceQueue(MAINT_TASK)의 3중 구조로 운영한다.
+- 처리 우선순위는 Safety Priority 규칙을 따르며, 기본적으로 Input → Goal → Maintenance 순이다.
+
+Event 처리의 “커밋 경계(Commit Boundary)”는 다음으로 정의한다:
+
+1) slots.log append 완료 + fsync 성공 시점
+2) 그 이전에 발생한 Watchdog Kill은 해당 Event를 “미커밋”으로 간주하며 재실행 대상이다.
+3) 커밋 이후 Kill은 Event를 완료로 간주하며 재실행하지 않는다.
+
+
+상태 머신:
+
+```
+BOOT → RECOVERY → IDLE → RESPOND → MAINT → DEGRADED → READ_ONLY → SHUTDOWN
+
+- READ_ONLY 상태는 “노드 레벨(Node-level)” 상태이다.
+- READ_ONLY 전환 시:
+1) slots.log append 및 모든 Write API는 즉시 차단된다.
+2) GoalQueue / MAINT_TASK는 중단된다.
+3) USER_QUERY Read는 허용되되, CommitIndex와 LastAppliedIndex가 일치하는 데이터에 한해 응답한다.
+4) Core B(Farmer)는 자동 Suspend 상태로 유지된다.
+
+```
+
+1-2. Panic Recovery
+
+* slots.log replay
+* recovery.log rollback
+* Memory 재구성
+
+1-3. Graceful Shutdown
+
+* StopSignal 수신
+* Memory snapshot
+* log flush
+* exit(0)
+
+Gate:
+
+* Crash 후 동일 Event ID에서 재개 성공 100%
+Cognitive Journal:
+thought.log에 {state_enum, trace_id, goal_id, cursor_node, remaining_steps}를 원자적(append-only) 기록한다.
+재기동 시 마지막 thought.log 엔트리에서 state_enum과 cursor_node를 복원하여 동일 인지 단계부터 재개한다.
+
+
+---
+
+# 2. Governance & Scheduling
+
+구현 파일:
+
+* scheduler.py
+
+2-1. Watchdog
+
+* 3 Tick(30ms) 무응답 → Kill
+* SIGUSR1 Suspend 요청을 받은 Core B는 30ms 내 Safe-point ACK를 반환해야 한다. ACK 미도달 시 Watchdog은 Kill한다. 단, ACK 이후 정리/flush는 최대 0.1초까지 허용한다.
+* Hot Restart
+
+2-2. Backpressure
+
+* Goal/MAINT 작업은 Phase 6 Resource Hard Cap(CPU≤20%, IO≤10%, 단일 Goal≤3600초, 초과 시 즉시 Abort/Kill)을 항상 우선 준수한다.
+* Queue 90% 초과:
+* Priority < 5 Drop
+* Goal Suspend
+
+Queue Drop Policy:
+- Drop 후보는 1차로 Priority < 5 이벤트를 대상으로 한다(우선 Drop).
+- 단, Priority < 5 이벤트 풀이 고갈되어도 Priority ≥ 5를 Drop로 확장하지 않는다. 대신 GOAL_TASK/MAINT_TASK는 Suspend 상태 유지 + 신규 GOAL/MAINT 이벤트 생성/큐 진입을 거부하여 Queue 점유율이 90% 이하로 회복될 때까지 유입을 차단한다. USER_QUERY는 최후 Drop 원칙을 유지한다.
+- 동순위(Priority 동일)인 경우에만 Oldest Drop을 적용한다.
+- USER_QUERY는 최후에 Drop한다.
+
+2-3. TTL Enforcement
+
+* 모든 Event TTL = 5초
+* 만료 시 StaleEventError Drop
+- 단, USER_QUERY TTL 만료는 silent drop 금지. 사용자에게 StaleEventError를 반환한다.
+
+2-4. Multi-Process Model
+
+* Reflex Shared Memory는 read-optimized cache 계층이며, 최종 진실(Source of Truth)은 항상 slots.log replay 결과이다.
+* Reflex write는 Leader/Core A 단일 권한 모델을 따른다.
+* Shared Memory 갱신은 versioned snapshot 방식으로 수행하며, 동시 접근은 atomic pointer swap(CAS) 기반으로만 허용한다.
+
+* Core A / Core B 분리
+* Shared Memory Reflex 공유
+* SIGUSR1 0.1초 내 Safe Point
+* 실패 시 Kill + Restart
+* Safe-point 성공 조건:
+   1) Core B가 SUSPENDED 상태 플래그를 Shared Memory에 기록
+   2) Core B가 보유 중인 파일/프로세스 락을 해제
+   3) Core B가 write 중이던 로그/버퍼를 flush(가능하면 fsync 포함, 불가 시 “flush 완료” 플래그로 대체)
+	- Safe-point flush는 Phase 1 Storage 정책을 따른다 (fsync=ON 환경 유지)
+* Safe-point 실패 판정: 위 1)~3) 중 하나라도 0.1초 내 미완료면 실패 → Watchdog이 Kill 수행
+* Gate: “SIGUSR1 후 0.1초 내 Safe-point 성공 100%”는 위 조건을 기준으로 판정
+
+---
+
+# 3. Event Object Schema
+
+구현 파일:
+
+* event.py
+
+```
+struct Event {
+ Type(1B),
+ ID(16B_UUID),
+ Priority(1B),
+ TTL(4B),
+ Payload_Ptr(8B),
+ Trace_ID(16B)
+}
+
+- TTL(4B)은 uint32 TTL_ms(밀리초)이며, 이벤트 생성 시점부터의 잔여 유효시간(ms)로 해석한다. (기본 5000ms)
+- Payload_Ptr(8B)는 프로세스 로컬 포인터를 금지하며, **Shared Memory의 (handle/offset) 또는 IPC로 해석 가능한 불변 참조(ID)**로만 기록한다.
+```
+
+Type Enum:
+
+* 0x00 USER_QUERY
+* 0x01 GOAL_TASK
+* 0x02 MAINT_TASK
+* 0x03 RECOVERY
+* 0x04 BENCH
+
+Gate:
+
+* 스키마 외 이벤트 생성 0건
+
+---
+
+# 4. Resilience Layer
+
+구현 파일:
+
+* resilience.py
+
+4-1. Disk Guard
+
+* 95% 사용 시 READ_ONLY 전환
+* Web Cache Evict
+
+4-2. Registry Recovery
+
+* slots.log 전체 Replay
+* master_registry.json 재생성
+
+---
+
+# 5. Benchmark Core Spec
+
+구현 파일:
+
+* benchmark.py
+
+5-1. SLO
+
+- RAM/IO 선형 확장성 (설정 임계치(예: 8GB)까지 선형 확장 유지)
+- Reflex ≤10ms (p99)
+- ChainWalk ≤50ms (p95)
+- Boot Replay ≤3초는 1억 노드(100M nodes) 기준으로 보장한다.
+- (운영 강제) config.py에 목표 Latency/RAM 상한을 정의하고, 초과 시 Shard Split을 강제 실행한다.
+- Gate: 상한 초과 조건에서 Shard Split이 100% 발동하며, 회귀 테스트로 고정한다.
+
+
+5-2. Workload Profile
+
+* Read:
+
+  * Reflex 70%
+  * Graph 25%
+  * Chain 5%
+* Write:
+
+  * Idle 1000 ops/sec
+  * Burst 시 write ops/sec를 0으로 동적 감쇠(=쓰기 중단)한다.
+
+5-3. Success Metrics
+
+* Edge Density +20%
+* E2E ≤0.5초
+
+---
+
+# 6. Intelligence QA & Stress Suite
+
+구현 파일:
+
+* qa.py
+
+6-1. Hallucination Zero
+
+* Z-Shard bitwise compare 100%
+
+6-2. Logical Completeness
+
+* 끊긴 연결 0
+
+6-3. Contention Test
+
+* 동일 Slot_ID 100 CAS
+* p99 < 5ms
+
+6-4. Tail Latency
+
+* 상위 0.1% (p99.9) 상시 모니터링
+
+6-5. Memory Pressure
+
+* RAM 95% 시 Disk Swap 성능 측정
+
+---
+
+# 7. Regression & Harness
+
+구현 파일:
+
+* regression.py
+
+7-1. 환경 고정
+
+* NVMe ≥2000MB/s
+* fsync=ON
+* CPU Affinity 고정
+
+7-2. Regression Gate
+
+* p99 Latency 15% 증가 시 Fail
+* 20% 증가 시 자동 빌드 차단
+
+7-3. JSON Histogram
+
+* Run_ID
+* Entropy_State 기록
+
+7-4. Cold/Hot Run 기록 규칙
+
+* Drop Caches 이후 Warm-up 없이 1회 실행(Cold Run) 측정/저장
+
+* 100회 실행 후(Hot Run) 측정/저장
+
+* Cold/Hot을 분리하여 JSON 히스토그램에 함께 기록
+---
+
+# 8. Cluster Sharding & Consensus
+
+구현 파일:
+
+* cluster.py
+
+8-1. Leader Append Only
+
+* slots.log Leader Only Append
+* Follower Replicate-only
+* Write는 Leader 강제
+
+8-2. Raft-Lite
+
+* Quorum N/2+1
+* Ack N/2+1 Commit
+* Split-Brain Fencing
+* Joint Consensus
+* Epoch 관리
+
+Leader 선출 완료 전까지 모든 Write는 차단한다.
+Read는 CommitIndex와 LastAppliedIndex가 일치하는 Shard에서만 허용한다.
+
+
+8-3. Partition Runbook
+
+* Minority 그룹은 Stale_Data_Warning과 함께 “마지막 체크포인트 데이터만” 제공한다.
+* Majority → Leader 재선출
+* 낮은 Epoch 그룹 Overwrite
+
+8-4. Catch-up
+
+* master_registry.json Snapshot
+* slots.log Segment Replay
+
+8-5. Client Redirect
+
+* 301 스타일 리더 주소 반환
+
+8-6. LastAppliedIndex
+
+* CommitIndex 일치 시 최신 인정
+
+Read Safety:
+LastAppliedIndex != CommitIndex인 노드는 최신 읽기(Read) 응답을 금지하고 READ_ONLY로 강등한다.
+클라이언트는 Leader로 Redirect되며, CommitIndex 일치 후에만 Read를 재개한다.
+
+
+8-7. Physical Schema
+
+```
+[Term(8B)][Index(8B)][Op_Code(1B)]
+[Slot_ID(4B)][New_Head(8B)][Checksum(4B)]
+```
+
+8-8. Fencing Token
+
+* Epoch_ID(8B)
+* Token < Current_Epoch Reject
+
+8-9. Remote Shard / Cluster_Map
+
+* 로컬에 없는 데이터 요청 시 Cluster_Map을 통해 다른 노드의 Z-bin을 조회한다.
+* 조회 대상은 “CommitIndex와 LastAppliedIndex가 일치하는 Shard”로 제한한다(불일치 노드는 READ_ONLY/Redirect).
+
+Gate:
+
+* Split-Brain 시 이중 리더 0건
+* Epoch 낮은 쓰기 수용 0건
+
+---
+
+# Phase 7 최종 Gate
+
+1. 10ms Tick Drift ±1ms 유지
+2. 30ms Watchdog Kill 100%
+3. Boot Replay 1억 노드 ≤3초
+4. Reflex p99 ≤10ms
+5. ChainWalk p95 ≤50ms
+6. Hallucination Rate 0%
+7. Cluster Quorum Commit 일관성 100%
+8. Split-Brain 이중 리더 0건
+9. Regression Fail 자동 차단 100%

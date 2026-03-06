@@ -1,0 +1,476 @@
+## 3단계_기술명세서_구현_세부정보.txt
+
+Phase 3: 초감각 인터페이스 및 자율 진화
+목표:
+Reflex 0.01초 응답, Farmer 자율 학습, LLM 환각 차단, 프로토콜 자율 확장, Truth Spectrum 완전 적용
+
+============================================================
+0. 전역 불변 규칙 (Phase 3 Constitutional Invariants)
+===============================================
+
+0-1. 역할 분리 불변
+
+Core A (Reasoner):
+
+* 논리 교차점 탐색 및 Logic_Map 생성의 유일한 주체
+
+Translator (LLM):
+
+* JSON 데이터를 문장으로 조립하는 도구
+* 사고 금지
+* 외부 정보 접근 금지
+
+Core B (Farmer):
+
+* Idle 상태에서만 동작
+* 지식 확장 전용
+
+0-2. LLM 입력 봉쇄 규칙
+
+LLM 입력은 반드시:
+
+* Farmer가 수집한 웹 원문은 LLM에 직접 전달하지 않는다. 웹 내용은 Baker가 Z-Shard payload로 구조화 저장하며, Translator에는 Reasoner가 생성한 Logic_Map(JSON)과 evidence 메타 정보만 전달된다.
+* Strict JSON Logic_Map
+* 자연어 원문 전달 금지
+* 검색 결과 원문 전달 금지
+
+위반 시 즉시 FAIL.
+
+============================================================
+
+1. Zero-Latency Reflex Core
+   ============================================================
+
+정확도(Accuracy) 정의:
+동일 질문군(정규화된 질문 텍스트)의 정답 Q&A 매칭 성공률
+최근 N(예: 500)건의 Reflex 응답에 대해, Reasoner 기준 답변과의 일치 여부로 산정
+
+측정 불변:
+Accuracy < 99%이면 Reflex Bypass 금지, 강제 Reasoner 위임
+Accuracy 계산 결과는 주기적으로 갱신되어야 함(예: Farmer idle 타임)
+
+구현 파일:
+* reflex.py
+* reflex.png (전용 Shard)
+
+1-1. In-Memory Shard
+
+* reflex.png는 Registry.shard_map에 등록되는 정식 인덱스 샤드이며, 픽셀에는 Head_Slot_ID(포인터)만 저장한다. Payload는 reflex 전용 Z-Shard(.zbin)에 저장된다.
+* 시스템 부팅 시 reflex.png 전량 RAM 로드
+* 자료구조: Python dict (hash → answer_slot_id / head_slot_id)
+* Reflex 조회(응답) 경로에서는 디스크 I/O 금지 (단, Promotion 동기화 Safe-Write는 **응답 반환 이후(post-response)**에 한해 허용)
+* Promotion 발생 시 RAM 인덱스 갱신 후 reflex.png 인덱스 파일에도 Safe-Write로 동기화하여 재부팅 후에도 승격 상태가 유지되게 한다.
+
+1-2. SHA-256 Lookup
+
+입력:
+
+* 사용자 질문 텍스트
+
+처리:
+
+* SHA-256 해시 계산
+* Dictionary O(1) 조회
+
+조건:
+
+* 매칭 정확도 ≥ 99%
+* A ≥ 0xE0
+* Layer 0 또는 1
+* Evidence Citation 존재
+
+조건 불충족 시 Reasoner로 위임
+
+1-3. SLO 정의
+
+* 목표 SLO: 평균 ≤ 0.01초, P99 ≤ 0.02초 (단, Phase 3 Gate에서는 시간 기반 assert를 금지하고, bench 실행 결과(로그/리포트)로만 측정/제출한다.)
+
+1-4. Short-term Context Ring
+
+* reflex.png 상단 0~100 라인은 Ring Buffer 인덱스 영역이며, head_slot_id/slot_id 포인터만 저장한다. 실제 문맥 레코드는 Z-Shard(.zbin) payload에 저장한다.
+* 활성 문맥 윈도우는 최근 10턴으로 고정한다.
+(0~100 라인은 인덱스 저장 “용량”이며, 실제 대명사 해석/조회에 사용하는 활성 범위는 최근 10턴만 사용하고 나머지는 순환 덮어쓰기/예약 영역으로 취급한다.)
+* Z-Shard 문맥 레코드(payload) 구조: [turn_id, subject, object, timestamp]
+* 대명사 해석 시 Ring Buffer 포인터를 우선 조회한 뒤, 포인터가 가리키는 문맥 레코드는 디스크 I/O 없이(RAM 캐시/프리로드/mmap) 조회한다. (미존재 시 Reasoner 위임 또는 응답 종료 후 기록본에서 조회).
+* 포인터(reflex.png) 갱신은 해당 Z-Shard 문맥 레코드 append가 ‘완료/검증(checksum)’된 뒤에만 수행한다. (미완료 시 포인터 갱신 금지)
+* 동일 세션 내 다음 요청이 들어오기 전, 직전 응답의 context 레코드는 반드시 메모리 캐시(링버퍼/프리로드)에 존재해야 한다. (디스크 flush는 비동기 허용)
+
+============================================================
+2. Real-time Promotion Loop
+===========================
+
+Layer 제한 규칙:
+- Reflex 승격은 Layer 0 또는 Layer 1 출처에 한해 허용된다.
+- Layer 2 이상(추론 결과/가설/유저 생성 데이터)은 A 값이 높더라도 Reflex 승격 금지.
+- 위반 시 즉시 FAIL.
+- Layer 0: 불변 규격/공식 SSOT(예: RGBA 레지스터, 내부 확정 프로토콜, 내부 검증된 구조 데이터)
+- Layer 1: Baker로 구조화 저장된 외부 근거(웹/문서) 중 evidence로 검증 가능한 것
+- Layer 2+: Reasoner 추론/가설/유저 생성 텍스트(Reflex 승격 금지)
+
+
+금지 규칙:
+유저 긍정 피드백(좋아요/재질문 없음)만으로는 Reflex 승격 불가
+A>=0xE0 + (Layer 0 또는 Layer 1) + Evidence Citation 3요소가 하나라도 없으면 승격 시도 자체가 FAIL
+
+2-1. 승격 조건
+필수:
+
+* A ≥ 0xE0
+* Layer 0 또는 Layer 1
+* Evidence Citation 존재
+
+보조:
+
+* 긍정 피드백
+* 재질문 없음
+
+2-2. 승격 절차
+
+1. Q&A 구조 직렬화
+2. SHA-256 키 생성
+3. In-Memory reflex 등록
+4. 중복 검사 후 저장
+
+2-3. 안전 규칙
+
+* 동일 키 중복 저장 금지
+* 승격 후 자동 재검증 불가
+* Farmer 검증 전까지 등급 유지
+
+============================================================
+3. Core B: The Farmer
+=====================
+
+구현 파일:
+
+* agent_parts/core.py
+* baker.py
+
+3-1. Gap Discovery
+
+* 그래프 Edge 밀도 분석
+* R/G/A 점수 평균 계산
+* 기준 이하 노드 Curiosity Queue 등록
+
+3-2. Idle-time Baking
+
+Idle 정의:
+
+* CPU 사용률 ≤ config.IDLE_CPU_THRESHOLD
+* User Input 없음
+
+동작:
+
+* Web 검색
+* Baker 처리
+* Z-Shard 저장
+* A-Channel 초기값 설정
+
+※ Web 검색은 WebProvider 인터페이스로 추상화하며, 테스트 환경에서는 고정 fixture 데이터로 대체한다.
+
+3-3. Task Interrupt Protocol
+
+감지:
+
+* 키 입력 이벤트 발생
+
+절차:
+
+1. 현재 작업 상태 저장
+2. Safe Pause
+3. Core A로 리소스 전환
+4. 응답 종료 후 재개
+
+Interrupt는 ‘다음 스케줄링 포인트(루프 1회/틱 1회) 이내’에 반드시 발생해야 한다. (시간(ms) 수치 보장은 Phase 7 Benchmark Spec에서만 측정한다.)
+
+============================================================
+4. Strict Translator & JSON Lockdown
+====================================
+
+구현 파일:* agent.py
+주의: agent.py는 Phase1의 ask 파이프라인(게이팅/웜업/디핑)을 포함한 공유 파일이므로, 기존 단계 로직은 유지하고 Translator는 “응답 생성 단계”로 추가만 한다.
+
+4-1. Logic_Map 구조
+
+{
+  "meta": {
+    "confidence": "Fact(0xC0)",       
+// ※ 위 스키마의 confidence(float)는 Phase3 "원본 Logic_Map(내부용)" 예시다. Translator 입력(ExportV5)에서는 confidence를 반드시 "Label(0xHH)" 문자열로 변환한다.
+    "evidence": [
+      {
+        "slot_id": string, 	// Z-Shard 내부 slot 식별자 (필수)
+        "shard": string, 		// shard 파일명 (필수)
+        "lane": int,		// 0~(config.LANE_COUNT-1)
+        "x": int,
+        "y": int,
+        "a": int,
+        "r": int,
+        "g": int,
+        "layer": int,
+        "checksum": string	// CRC 또는 hash 값 (필수)
+      }
+    ],
+    "timestamp": "",
+    "shard_origin": "",
+    "search_depth": 0
+  },
+  "nodes": [
+    {
+      "id": "",
+      "label": "",
+      "type": ""
+    }
+  ],
+  "edges": [
+    {
+      "source": "",
+      "target": "",
+      "relation_code": "",
+      "relation_text": "",
+      "confidence": 0.0,
+      "context_id": ""
+    }
+  ]
+}
+
+- 자연어 포함 금지
+- Translator(LLM)에게 전달되는 최종 입력 JSON은 meta/nodes/edges만 포함해야 하며, 그 외 키(goal/path 등)가 존재하면 스키마 위반으로 즉시 Abort한다.
+※ Phase5 호출 시에는 반드시 ExportV5 정규화를 거친 JSON만 전달한다. Phase3 원본 Logic_Map은 직접 전달 금지.
+- Translator(LLM) 입력으로는 ExportV5 JSON을 사용하며, Phase3 원본 Logic_Map(예: evidence 포함)은 내부 판정/저장용으로만 유지한다.
+
+* ExportV5(Phase5 전달용) 정규화:
+    - meta는 {timestamp, shard_origin, search_depth}만 남기고, meta.confidence/meta.evidence 및 meta.schema_version 등 Phase5 스키마 외 키는 제거한다.
+   - (내부용 Phase3 원본 Logic_Map에 한해) meta.schema_version(옵션)은 허용한다. 단, Phase5로 전달되는 ExportV5에는 포함 금지(제거). (그 외 미정의 필드는 스키마 위반)
+    - edge.confidence(float)는 "Label(0xHH)" 문자열로 변환한다(예: "Fact(0xC0)").
+    - edge에는 {source,target,relation_code,relation_text,confidence,context_id}만 남긴다.
+
+※ Reflex 승격 조건 중 “Evidence Citation 존재”는
+   evidence.length >= 1 AND evidence[0].slot_id 존재
+   를 만족해야 한다.
+
+4-2. Strict Persona
+
+시스템 프롬프트 고정:
+"너는 사고하지 않는다. 입력된 JSON만 문장으로 변환하라."
+
+4-3. 정보 독점 공급
+
+질문이 "부작용"이면:
+
+* NEGATIVE_EFFECT (0x22) 경로만 전달
+* 긍정 경로 차단
+
+4-4. 출력 검증
+
+LLM 출력(자연어)에 Logic_Map(JSON)에 존재하지 않는 신규 사실/엔티티/근거를 추가하면(=JSON 밖 정보 사용):
+
+* 즉시 폐기
+* 재시도 1회
+* 실패 시 UNKNOWN 반환
+
+※ JSON Schema 불일치 시 즉시 Reject 처리하고 Farmer로 전달한다. LLM 출력은 절대 보정하지 않는다.”
+
+============================================================
+5. Self-Evolving Schema
+=======================
+
+
+Protocol_Registry 저장 규격:
+예시: AI가 "A는 B의 경쟁자다" 관계를 발견했는데 기존 코드에 없다면, 비어 있는 0x8A를 할당하고 "0x8A = Rivalry"를 Protocol_Registry에 Append-Only로 기록한다.
+- Protocol_Registry는 전용 Z-Shard 논리 타일에 저장된다.
+- 각 신규 코드 할당은 Append-Only 방식으로 기록된다.
+- 포맷:
+  [Code 1B][Name][Timestamp][Creator=AI][Checksum]
+충돌 처리:
+- 동일 의미 코드 중복 발견 시 신규 할당 금지
+- Checksum 불일치 시 롤백
+- Registry 손상 시 마지막 유효 상태로 복구
+- Protocol_Registry는 (0x80~0xFF AI_AUTO_ALLOCATED 범위에 한해) 동적 할당의 권위 레지스트리다. 단, RGBA 레지스터 테이블(기본 규격)이 최상위 SSOT이며, 충돌 시 RGBA를 우선한다.
+1) Protocol_Registry(Z-Shard)는 0x80~0xFF(AI_AUTO_ALLOCATED) 구간의 관계 코드 정의 SSOT이며, 0x00~0x7F 기본 구간은 packets.py의 RGBA 레지스터 테이블이 SSOT이다.
+2) 불일치가 0x00~0x7F 구간에서 발생하면 packets.py의 RGBA 레지스터 테이블이 최종 진실이며, Protocol_Registry 및 master_registry.json의 custom_protocols에 있는 해당 엔트리는 폐기한다. 불일치가 0x80~0xFF 구간에서 발생하면 Protocol_Registry replay 결과가 최종 진실이며, master_registry.json의 custom_protocols에 있는 해당 엔트리는 폐기한다.
+
+
+구현 파일:
+
+* packets.py
+* Protocol_Registry
+
+5-1. 비트 영역 분리
+
+R Channel:
+0x00~0x7F 인간 정의 영역
+0x80~0xFF AI 자율 영역
+
+5-2. 동적 코드 할당
+
+신규 관계 발견 시:
+
+1. 미사용 코드 탐색
+2. 0x8X 범위 할당
+3. Protocol_Registry 기록
+4. 충돌 검사
+
+5-3. 충돌 방지
+
+* 동일 의미 중복 코드 생성 금지
+* Registry checksum 유지
+
+============================================================
+6. Truth Spectrum (A-Channel)
+구현 파일: packets.py(구간/Enum), agent.py(톤/λ/승격·강등 적용 및 응답 정책)
+=============================
+
+SSOT: 구간/Enum(정의)은 packets.py가 최우선이며, λ/톤/승격·강등의 “정책 적용 및 응답 반영”은 agent.py(응답 단계)가 최우선이다.
+
+A-Channel 감쇠 불변 규칙:
+A 값은 단순 신뢰도 수치가 아니라
+시간 감쇠(λ)의 계수를 직접 결정한다.
+Rumor        → λ_fast
+Unconfirmed  → λ_mid
+Fact         → λ_slow
+Absolute     → λ = 0
+승격 또는 강등 발생 시,
+감쇠 정책도 즉시 변경된다.
+
+
+G (Graph Intensity / Weight - 8bit)
+G는 관계의 강도 또는 연결 밀도를 나타내는 보조 채널이다.
+0x00 : 약한 연결
+0x40 : 중간 강도
+0x80 : 강한 연결
+0xFF : 절대적/결정적 연결
+G 값은 Reasoner 내부 스코어 계산에만 사용되며,
+Translator는 G 값을 직접 해석하지 않는다.
+G는 R/A와 동일하게 Z-Shard Payload 내부에 저장되며,
+PNG 픽셀과는 무관하다.
+
+
+
+A Channel (8-bit)
+0x01~0x7F Rumor
+0x80~0xBF Unconfirmed
+0xC0~0xFE Fact
+0xFF Absolute Truth
+
+A-Channel 감쇠 및 톤 불변 규칙
+A 값은 단순 신뢰도 수치가 아니라,
+시간 감쇠(λ) 계수와 응답 어조를 동시에 결정한다.
+Rumor (0x01~0x7F)
+- λ_fast 적용 (빠른 풍화)
+- 접두어: "확인되지 않았으나"
+Unconfirmed (0x80~0xBF)
+- λ_mid 적용
+- 접두어: "보도에 따르면"
+Fact (0xC0~0xFE)
+- λ_slow 적용 (느린 풍화)
+- 단정적 어조 사용
+Absolute Truth (0xFF)
+- λ = 0 (감쇠 없음)
+- 영구 불변
+승격 또는 강등이 발생하면,
+해당 노드의 감쇠 정책과 어조 정책도 즉시 변경된다.
+주의: “즉시 변경”은 내부 값만 바뀌는 것이 아니라, 같은 요청의 최종 응답 문장에도 톤/접두어/단정성이 즉시 반영되어야 한다.
+
+
+
+6-1. Tone Enforcement
+
+Rumor:
+"확인되지 않았으나"
+
+Unconfirmed:
+"보도에 따르면"
+
+Fact:
+단정적 어조
+
+Absolute:
+감쇠 없음
+
+6-2. 승격
+
+Rumor → Unconfirmed → Fact
+
+조건:
+
+* Farmer 교차 검증 성공
+
+6-3. 강등
+
+* 반박 증거 발견 시 즉시 강등
+* 제외/비활성화 시: “A=0x00(NULL/INACTIVE)”로 추론 입력에서 제외한다. 단, “삭제(Tombstone)” 판정은 별도 삭제 플래그/정책으로 구분한다.
+
+============================================================
+7. RGBA 논리 레지스터 불변 규격 (Protocol v3.0)
+=====================================
+
+Phase 3의 Truth Spectrum 정의(A-Channel 구간 정의)는
+상위 규격이며,
+후속 단계(Phase 4~7)의 신뢰도 정책은
+이 구간 정의를 침범하거나 재정의할 수 없다.
+
+
+우선권 규범:
+본 RGBA 레지스터 테이블(0x00~0x7F 기본 구간)은 시스템 내 유일한 진실(SSOT)이다.
+다른 문서/설계/코드와 충돌할 경우, 이 테이블 정의가 최우선이다.
+
+구현 파일:
+* packets.py (Enum 하드코딩)
+
+R (Relation)
+0x01 CAUSE
+0x22 NEGATIVE_EFFECT
+0x60 IS_A
+0x80~0xFF AI_AUTO_ALLOCATED
+
+A (Trust)
+0xE0 VERIFIED
+0xC0 FACT_MIN
+0x80 UNCONFIRMED_MIN
+0x00 NULL/INACTIVE (추론/판결 입력에서 제외; 삭제 여부는 별도 삭제 플래그/정책으로 구분)
+0xFF ABSOLUTE_TRUTH (감쇠 없음)
+
+G (Graph Intensity - Fixed Enum)
+0x00 WEAK
+0x40 MEDIUM
+0x80 STRONG
+0xFF ABSOLUTE
+
+B (Reserved - Fixed Enum)
+0x00 RESERVED (사용 금지)
+
+이 값은 Z-Shard Payload 내부에 저장된다.
+PNG와 무관하다.
+
+============================================================
+8. 성능 및 안전성 상한
+==============
+
+Reflex:
+* O(1) Hash Lookup
+
+Farmer:
+* Idle 시만 실행
+
+Translator:
+* JSON 외 입력 차단
+* Phase5 Logic_Map 스키마를 따른다: edge.confidence 는 반드시 문자열 "Label(0xHH)" 로 직렬화한다.
+
+LLM:
+* Hallucination 0건
+
+============================================================
+Phase 3 최종 Gate
+===============
+
+1. Reflex 응답 ≤ 0.01초
+2. Bypass 조건(Accuracy ≥ 99% 포함) 충족 시에만 작동
+3. Farmer는 Idle 상태에서만 동작
+4. Task Interrupt 100% 보장 (Interrupt는 “다음 스케줄링 포인트(루프 1회/틱 1회) 이내”에 반드시 발생해야 한다. (시간(ms) 수치 보장은 Phase 7 Benchmark Spec에서만 측정한다.))
+5. LLM은 JSON 외 데이터 접근 불가
+6. 신규 프로토콜 코드 충돌 0건
+7. A-Channel 4단계 스펙트럼 완전 적용
+8. Hallucination 0건
+9. Reflex P99 응답 ≤ 0.02초
+※ Reflex 시간(SLO/p99)은 bench 결과물로만 측정/제출하며, CI/pytest에서는 시간 기반 assert를 금지한다(플래키 방지).
+※ Gate 충족의 증거는 (junit.xml, pytest-report.json, coverage.xml, manifest.json + 각 SHA-256) 아티팩트 4종이 동시에 존재할 때만 인정한다(미제출=무효).
